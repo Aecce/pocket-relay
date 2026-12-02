@@ -1,0 +1,39 @@
+name: PocketRelay
+options:
+  deploymentTarget:
+    iOS: "15.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1"
+targets:
+  PocketRelay:
+    type: application
+    platform: iOS
+    sources: [App]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.aecce.pocketrelay
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Pocket Relay
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+  PocketRelayUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies:
+      - target: PocketRelay
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.aecce.pocketrelay.uitests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  PocketRelay:
+    build:
+      targets:
+        PocketRelay: all
+        PocketRelayUITests: [test]
+    test:
+      targets: [PocketRelayUITests]
