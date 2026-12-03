@@ -4,7 +4,7 @@ final class SecureTaskDemoTests: XCTestCase {
     func testPinnedPairingAndResume() throws {
         try XCTSkipIf(TaskDemoFixture.fingerprint.isEmpty, "Requires the disposable localhost demo fixture.")
         let wrongPin = String(repeating: "0", count: 64)
-        let rejected = launch(pin: wrongPin)
+        let rejected = launch(pin: wrongPin, reset: true)
         rejected.buttons["demo.pair"].tap()
         waitForText(rejected, "无法建立加密连接，请核对 Win 地址和指纹")
         rejected.terminate()
@@ -19,14 +19,25 @@ final class SecureTaskDemoTests: XCTestCase {
         XCTAssertEqual(pause.label, "恢复并补看进度")
         pause.tap()
         waitForText(app, "模拟任务已完成", timeout: 18)
+        let taskLabel = app.staticTexts["demo.task.id"]
+        XCTAssertTrue(taskLabel.exists)
+        let originalTask = taskLabel.label
+        XCTAssertTrue(originalTask.contains("任务编号："))
+        app.terminate()
+
+        let reopened = launch(pin: TaskDemoFixture.fingerprint)
+        XCTAssertFalse(reopened.buttons["demo.pair"].exists)
+        XCTAssertTrue(reopened.staticTexts["demo.task.id"].waitForExistence(timeout: 8))
+        XCTAssertEqual(reopened.staticTexts["demo.task.id"].label, originalTask)
+        waitForText(reopened, "模拟任务已完成", timeout: 18)
         for seq in 1...3 {
-            XCTAssertEqual(app.staticTexts.matching(identifier: "demo.event.\(seq)").count, 1)
+            XCTAssertEqual(reopened.staticTexts.matching(identifier: "demo.event.\(seq)").count, 1)
         }
     }
 
-    private func launch(pin: String) -> XCUIApplication {
+    private func launch(pin: String, reset: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
-        app.launchArguments = ["--secure-demo-test-loopback"]
+        app.launchArguments = ["--secure-demo-test-loopback"] + (reset ? ["--secure-demo-test-reset"] : [])
         app.launchEnvironment = [
             "POCKET_DEMO_FINGERPRINT": pin,
             "POCKET_DEMO_CODE": TaskDemoFixture.code
