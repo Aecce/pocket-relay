@@ -12,6 +12,46 @@ final class ConnectionTests: XCTestCase {
         check(arguments: [], expected: "请输入有效的局域网 IPv4 和端口")
     }
 
+    func testSSHReportsUnavailableWithoutConfiguration() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--lan-test-loopback"]
+        app.launch()
+        app.buttons["SSH Linux"].tap()
+        app.buttons["connection.run"].tap()
+        expectStatus(app, "Windows 尚无通过的 SSH Linux 自检")
+    }
+
+    func testSavedTargetSurvivesRestartAndCanBeDeleted() {
+        let app = XCUIApplication()
+        app.launchEnvironment["POCKET_RELAY_UI_TEST_STORE"] = UUID().uuidString
+        app.launch()
+        let host = app.textFields["connection.host"]
+        host.tap()
+        host.typeText("192.168.50.42")
+        let name = app.textFields["targets.name"]
+        name.tap()
+        name.typeText("Test PC\n")
+        app.buttons["targets.save"].tap()
+        XCTAssertEqual(app.staticTexts["targets.feedback"].label, "已保存")
+
+        app.terminate()
+        app.launch()
+        app.buttons["targets.menu"].tap()
+        app.buttons["Test PC"].tap()
+        XCTAssertEqual(host.value as? String, "192.168.50.42")
+        app.buttons["targets.delete"].tap()
+        XCTAssertEqual(app.staticTexts["targets.feedback"].label, "已删除")
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(app.buttons["targets.menu"].label.contains("0"))
+    }
+
+    private func expectStatus(_ app: XCUIApplication, _ expected: String) {
+        let status = app.staticTexts["connection.status"]
+        let condition = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", expected), object: status)
+        XCTAssertEqual(XCTWaiter.wait(for: [condition], timeout: 12), .completed)
+    }
+
     private func check(arguments: [String], expected: String) {
         let app = XCUIApplication()
         app.launchArguments = arguments
