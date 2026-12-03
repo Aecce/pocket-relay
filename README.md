@@ -28,6 +28,18 @@ py -3 bridge/pocket_relay.py --bind 192.168.1.10 --ssh-target lab-linux
 - 只有 Windows 本地启动时才会尝试 SSH。它通过非交互模式运行固定的 Linux 类型和随机回执检查；不接受 App 提供的 SSH 命令、不关闭主机密钥验证。App 的 SSH Linux 选项只查询这次启动自检，**不是实时连通状态、Shell 或 Codex 控制**。要重新检查 SSH，在 Windows 重启小程序。
 - 未配置 SSH 或自检失败时，Windows 直连测试仍然可用。新 App 的 Windows 测试兼容上一版桥接程序；SSH Linux 状态需要新版桥接程序。
 
+## 加密任务演示（独立端口）
+
+这条链路只处理内置模拟任务，不收命令、代码或文件，也不访问 SSH 或 Codex。准备 Python 和 OpenSSL（`openssl` 不在 PATH 时，用 `--openssl` 传可执行文件路径），在可信的同一局域网中运行：
+
+```powershell
+py -3 bridge/task_demo.py --bind 192.168.1.10
+```
+
+把示例地址替换为 Win 的实际 Wi-Fi IPv4。不要把端口 48082 暴露到公网。App 进「加密任务演示」，输入这个地址、Win 窗口里的 `FINGERPRINT` 和一次性 `PAIR`；只从你信任的 Win 屏幕核对指纹，不要在聊天里转发配对码。App 会先校验证书指纹，再通过 TLS 发送配对请求。每次服务启动重新生成证书和配对码；配对码十分钟后失效，当前演示一次只配一台设备。
+
+发送模拟任务后可以暂停接收，再恢复。Win 依据自己的时钟推进三条模拟事件；重连从上次事件继续，重发沿用同一个任务编号。**这一版的会话、进度和去重只在本次 App 页面和 Win 进程存活期间有效**，不支持系统杀掉 App 或 Win 重启后的恢复。关闭演示页面后如需重来，重启 Win 上的演示服务重新配对。旧的 48081 仅用于无凭据的局域网探测，不是这条加密链路。
+
 ## 构建与测试
 
 - GitHub Actions 的 `iOS prototype` 工作流生成 `PocketRelay-unsigned.ipa` 和模拟器测试结果。IPA 未签名，不保证设备可直接安装；目前未在 iOS 15.2 的 iPod 真机上验证。

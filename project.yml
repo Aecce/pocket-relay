@@ -18,8 +18,8 @@ targets:
         INFOPLIST_KEY_CFBundleDisplayName: Pocket Relay
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Pocket Relay 需要访问同一 Wi-Fi 上的 Windows 测试小程序。"
-        MARKETING_VERSION: "0.3.0"
-        CURRENT_PROJECT_VERSION: "3"
+        MARKETING_VERSION: "0.4.0"
+        CURRENT_PROJECT_VERSION: "4"
   PocketRelayUITests:
     type: bundle.ui-testing
     platform: iOS
