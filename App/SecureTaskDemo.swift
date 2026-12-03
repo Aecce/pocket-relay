@@ -31,6 +31,7 @@ private struct DemoPayload: Encodable {
     var token: String? = nil
     var id: String? = nil
     var after: Int? = nil
+    var target: String? = nil
 }
 
 private struct DemoEvent: Decodable, Identifiable {
@@ -42,6 +43,7 @@ private struct DemoEvent: Decodable, Identifiable {
         case "queued": return "任务已接收"
         case "working": return "模拟任务运行中"
         case "finished": return "模拟任务已完成"
+        case "interrupted": return "桥接已重启，任务中断，未自动重跑"
         default: return "未知事件"
         }
     }
@@ -52,6 +54,7 @@ private struct DemoReply: Decodable {
     var token: String?
     var id: String?
     var events: [DemoEvent]?
+    var target: String?
 }
 
 private enum DemoNetworkError: Error { case connection, response, timedOut }
@@ -146,6 +149,60 @@ private final class DemoConnection {
     }
 }
 
+private struct SavedDemoSession: Codable {
+    let host: String
+    let port: String
+    let fingerprint: String
+    let token: String
+    let taskID: String?
+    let target: String
+
+    struct KeychainError: Error {
+        let status: OSStatus
+    }
+
+    private static func key(_ account: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "PocketRelay.SecureTaskDemo.v1",
+            kSecAttrAccount as String: account
+        ]
+    }
+
+    static func load(account: String) throws -> Self? {
+        var query = key(account)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let bytes = result as? Data else {
+            throw KeychainError(status: status)
+        }
+        return try JSONDecoder().decode(Self.self, from: bytes)
+    }
+
+    func save(account: String) throws {
+        let query = Self.key(account)
+        let data = try JSONEncoder().encode(self)
+        let status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if status == errSecSuccess { return }
+        guard status == errSecItemNotFound else { throw KeychainError(status: status) }
+        var item = query
+        item[kSecValueData as String] = data
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        let addStatus = SecItemAdd(item as CFDictionary, nil)
+        guard addStatus == errSecSuccess else { throw KeychainError(status: addStatus) }
+    }
+
+    static func remove(account: String) throws {
+        let status = SecItemDelete(key(account) as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw KeychainError(status: status)
+        }
+    }
+}
+
 @MainActor
 struct SecureTaskDemoView: View {
     @State private var host = ""
@@ -156,10 +213,18 @@ struct SecureTaskDemoView: View {
     @State private var token: String?
     @State private var taskID = UUID().uuidString.lowercased()
     @State private var submitted = false
+    @State private var pollRevision = 0
+    @State private var executionTarget = "windows"
+    @State private var targetLocked = false
     @State private var events: [DemoEvent] = []
     @State private var paused = false
     @State private var busy = false
+    @State private var restored = false
+    @State private var storageAvailable = false
+    @State private var confirmForget = false
     @State private var status = "尚未配对"
+
+    private var terminal: Bool { ["finished", "interrupted"].contains(events.last?.stage ?? "") }
 
     private var demoLoopback: Bool {
         #if DEBUG && targetEnvironment(simulator)
@@ -169,35 +234,46 @@ struct SecureTaskDemoView: View {
         #endif
     }
 
+    private var storageAccount: String { demoLoopback ? "simulator-test" : "device" }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 Text("仅演示任务进度。不会运行命令、连接 SSH 或启动 Codex。")
                     .foregroundColor(.secondary)
                 Text(status).accessibilityIdentifier("demo.status")
-                if token == nil {
+                if !storageAvailable {
+                    Button("重新读取本地记录", action: restore)
+                        .accessibilityIdentifier("demo.restore")
+                } else if token == nil {
                     TextField("Windows 局域网 IPv4", text: $host).keyboardType(.decimalPad)
                     TextField("TLS 端口（48082）", text: $port).keyboardType(.numberPad)
                     TextField("服务器证书指纹", text: $fingerprint).textInputAutocapitalization(.never).autocorrectionDisabled()
                     SecureField("一次性配对码", text: $pairingCode).textInputAutocapitalization(.never).autocorrectionDisabled()
                     Button("配对", action: pair).accessibilityIdentifier("demo.pair")
                 } else {
-                    Button(submitted ? "重发同一任务" : "开始模拟任务", action: start)
-                        .accessibilityIdentifier("demo.start")
-                    if submitted {
+                    Picker("模拟目标", selection: $executionTarget) {
+                        Text("Windows").tag("windows")
+                        Text("Linux（模拟 SSH）").tag("linux")
+                    }
+                    .disabled(targetLocked)
+                    .accessibilityIdentifier("demo.target")
+                    if targetLocked {
+                        Text("任务编号：\(taskID)").font(.caption).accessibilityIdentifier("demo.task.id")
+                    }
+                    if !terminal {
+                        Button(targetLocked ? "重发同一任务" : "开始模拟任务", action: start)
+                            .accessibilityIdentifier("demo.start")
+                    }
+                    if submitted && !terminal {
                         Button(paused ? "恢复并补看进度" : "暂停接收进度") { paused.toggle() }
                             .accessibilityIdentifier("demo.pause")
                     }
                     ForEach(events) { event in Text(event.label).accessibilityIdentifier("demo.event.\(event.seq)") }
-                    if events.last?.stage == "finished" {
-                        Button("准备下一条") {
-                            taskID = UUID().uuidString.lowercased()
-                            submitted = false
-                            events = []
-                            paused = false
-                            status = "已配对"
-                        }
+                    if terminal {
+                        Button("准备下一条", action: advance)
                     }
+                    Button("忘记本机配对", role: .destructive) { confirmForget = true }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -205,14 +281,27 @@ struct SecureTaskDemoView: View {
             .disabled(busy)
         }
         .navigationTitle("加密任务演示")
-        .task(id: submitted && !paused) {
+        .confirmationDialog("清除本机配对与任务记录？", isPresented: $confirmForget, titleVisibility: .visible) {
+            Button("清除本机记录", role: .destructive, action: forget)
+        } message: {
+            Text("不会取消桥接端任务或删除它的回执。重新配对前需要在 Windows 用 --re-pair 重启桥接。")
+        }
+        .task(id: submitted && !paused ? pollRevision : -1) {
             guard submitted, !paused, let endpoint, let token else { return }
             let id = taskID
-            while !Task.isCancelled && events.last?.stage != "finished" {
+            while !Task.isCancelled && !terminal {
                 let cursor = events.last?.seq ?? 0
                 do {
                     let reply = try await DemoConnection(endpoint).call(.init(action: "events", token: token, id: id, after: cursor))
                     guard !Task.isCancelled, taskID == id, !paused else { return }
+                    if reply.error == "unknown_task" {
+                        status = "桥接没有找到任务回执，未自动重发"
+                        return
+                    }
+                    if reply.error == "not_paired" {
+                        status = "此配对已失效，未自动重发"
+                        return
+                    }
                     let fresh = reply.events ?? []
                     guard reply.error == nil, reply.id == id,
                           fresh.enumerated().allSatisfy({ $0.element.seq == cursor + $0.offset + 1 }) else {
@@ -229,15 +318,99 @@ struct SecureTaskDemoView: View {
             }
         }
         .onAppear {
+            guard !restored else { return }
+            restored = true
             #if DEBUG && targetEnvironment(simulator)
             if demoLoopback {
                 let fixture = ProcessInfo.processInfo.environment
                 host = "127.0.0.1"
                 fingerprint = fixture["POCKET_DEMO_FINGERPRINT"] ?? ""
                 pairingCode = fixture["POCKET_DEMO_CODE"] ?? ""
+                if ProcessInfo.processInfo.arguments.contains("--secure-demo-test-reset") {
+                    do { try SavedDemoSession.remove(account: storageAccount) }
+                    catch {
+                        status = "无法清除模拟器测试记录"
+                        return
+                    }
+                }
             }
             #endif
+            restore()
         }
+    }
+
+    private func restore() {
+        do {
+            guard let saved = try SavedDemoSession.load(account: storageAccount) else {
+                storageAvailable = true
+                status = "尚未配对"
+                return
+            }
+            guard let savedEndpoint = DemoEndpoint(host: saved.host, port: saved.port,
+                                                  fingerprint: saved.fingerprint, allowLoopback: demoLoopback),
+                  saved.token.count == 64, saved.token.allSatisfy({ "0123456789abcdef".contains($0) }),
+                  ["windows", "linux"].contains(saved.target),
+                  saved.taskID.map({ UUID(uuidString: $0)?.uuidString.lowercased() == $0 }) ?? true else {
+                status = "本地配对记录无效，未建立连接"
+                return
+            }
+            host = saved.host
+            port = saved.port
+            fingerprint = saved.fingerprint
+            endpoint = savedEndpoint
+            token = saved.token
+            pairingCode = ""
+            executionTarget = saved.target
+            if let id = saved.taskID {
+                taskID = id
+                targetLocked = true
+                submitted = true  // Read back the saved intent only; never auto-submit.
+                status = "正在恢复原任务…"
+            } else {
+                status = "已配对"
+            }
+            storageAvailable = true
+        } catch {
+            status = "无法读取本机记录，未连接桥接"
+        }
+    }
+
+    private func save(token: String, id: String?, destination: String) throws {
+        try SavedDemoSession(host: host, port: port, fingerprint: fingerprint,
+                             token: token, taskID: id, target: destination)
+            .save(account: storageAccount)
+    }
+
+    private func clearTask() {
+        taskID = UUID().uuidString.lowercased()
+        submitted = false
+        targetLocked = false
+        events = []
+        paused = false
+    }
+
+    private func advance() {
+        guard let token else { return }
+        do { try save(token: token, id: nil, destination: executionTarget) }
+        catch {
+            status = "本机任务记录未更新"
+            return
+        }
+        clearTask()
+        status = "已配对"
+    }
+
+    private func forget() {
+        do { try SavedDemoSession.remove(account: storageAccount) }
+        catch {
+            status = "未能清除本机配对"
+            return
+        }
+        clearTask()
+        endpoint = nil
+        token = nil
+        pairingCode = ""
+        status = "尚未配对"
     }
 
     private func pair() {
@@ -260,6 +433,12 @@ struct SecureTaskDemoView: View {
                     status = "配对码错误、过期或已使用"
                     return
                 }
+                do { try save(token: secret, id: nil, destination: executionTarget) }
+                catch {
+                    pairingCode = ""
+                    status = "配对已在桥接端接受，但本机保存失败；请重新生成配对码"
+                    return
+                }
                 endpoint = target
                 token = secret
                 pairingCode = ""
@@ -272,16 +451,24 @@ struct SecureTaskDemoView: View {
 
     private func start() {
         guard let endpoint, let token else { return }
-        busy = true
         let id = taskID
+        let destination = executionTarget
+        do { try save(token: token, id: id, destination: destination) }
+        catch {
+            status = "未能保存任务编号，本次没有提交"
+            return
+        }
+        busy = true
+        targetLocked = true
         Task {
             defer { busy = false }
             do {
-                let reply = try await DemoConnection(endpoint).call(.init(action: "start", token: token, id: id))
-                guard reply.error == nil, reply.id == id else {
-                    status = "未能提交任务"
+                let reply = try await DemoConnection(endpoint).call(.init(action: "start", token: token, id: id, target: destination))
+                guard reply.error == nil, reply.id == id, reply.target == destination else {
+                    status = reply.error == "target_conflict" ? "任务编号已绑定其他目标，未重跑" : "未能提交任务"
                     return
                 }
+                pollRevision += 1
                 submitted = true
                 paused = false
             } catch {
