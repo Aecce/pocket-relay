@@ -7,6 +7,15 @@ on:
 permissions:
   contents: read
 jobs:
+  windows-bridge:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m unittest discover -s bridge -v
   ios:
     runs-on: macos-26
     timeout-minutes: 25
@@ -27,6 +36,7 @@ jobs:
           work="$(mktemp -d)"
           mkdir -p "$work/Payload"
           cp -R build/device/Build/Products/Release-iphoneos/PocketRelay.app "$work/Payload/"
+          plutil -extract NSLocalNetworkUsageDescription raw "$work/Payload/PocketRelay.app/Info.plist" >/dev/null
           plutil -extract MinimumOSVersion raw "$work/Payload/PocketRelay.app/Info.plist" | grep -Fx '15.0'
           (cd "$work" && zip -qry "$GITHUB_WORKSPACE/dist/PocketRelay-unsigned.ipa" Payload)
       - uses: actions/upload-artifact@v4
@@ -35,6 +45,14 @@ jobs:
           path: dist/PocketRelay-unsigned.ipa
       - name: Run simulator UI tests
         run: |
+          python3 -u bridge/pocket_relay.py > dist/probe.log 2>&1 &
+          bridge_pid=$!
+          trap 'kill "$bridge_pid" 2>/dev/null || true' EXIT
+          for i in {1..30}; do
+            grep -q '^READY 127.0.0.1:48081$' dist/probe.log && break
+            sleep 0.2
+          done
+          grep -q '^READY 127.0.0.1:48081$' dist/probe.log || { cat dist/probe.log; exit 1; }
           id="$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for k,ds in json.load(sys.stdin)["devices"].items() if ".iOS-" in k for d in ds if d.get("isAvailable") and d["name"].startswith("iPhone")))')"
           xcodebuild -project PocketRelay.xcodeproj -scheme PocketRelay -destination "id=$id" -parallel-testing-enabled NO -resultBundlePath dist/UITests.xcresult test
       - uses: actions/upload-artifact@v4
