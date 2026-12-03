@@ -216,6 +216,12 @@ struct ConnectionCheckView: View {
                         .accessibilityIdentifier("connection.run")
 
                     if mode == .lan { profileControls }
+                    NavigationLink {
+                        SecureTaskDemoView()
+                    } label: {
+                        Text("加密任务演示")
+                    }
+                    .accessibilityIdentifier("taskDemo.open")
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding()
