@@ -3,3 +3,6 @@
 /dist/
 *.xcresult
 /PocketRelay.xcodeproj/
+
+__pycache__/
+*.pyc
