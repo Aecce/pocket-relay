@@ -1,0 +1,44 @@
+import XCTest
+
+final class SecureTaskDemoTests: XCTestCase {
+    func testPinnedPairingAndResume() throws {
+        try XCTSkipIf(TaskDemoFixture.fingerprint.isEmpty, "Requires the disposable localhost demo fixture.")
+        let wrongPin = String(repeating: "0", count: 64)
+        let rejected = launch(pin: wrongPin)
+        rejected.buttons["demo.pair"].tap()
+        waitForText(rejected, "无法建立加密连接，请核对 Win 地址和指纹")
+        rejected.terminate()
+
+        let app = launch(pin: TaskDemoFixture.fingerprint)
+        app.buttons["demo.pair"].tap()
+        waitForText(app, "已配对")
+        app.buttons["demo.start"].tap()
+        let pause = app.buttons["demo.pause"]
+        XCTAssertTrue(pause.waitForExistence(timeout: 12))
+        pause.tap()
+        XCTAssertEqual(pause.label, "恢复并补看进度")
+        pause.tap()
+        waitForText(app, "模拟任务已完成", timeout: 18)
+        for seq in 1...3 {
+            XCTAssertEqual(app.staticTexts.matching(identifier: "demo.event.\(seq)").count, 1)
+        }
+    }
+
+    private func launch(pin: String) -> XCUIApplication {
+        let app = XCUIApplication()
+        app.launchArguments = ["--secure-demo-test-loopback"]
+        app.launchEnvironment = [
+            "POCKET_DEMO_FINGERPRINT": pin,
+            "POCKET_DEMO_CODE": TaskDemoFixture.code
+        ]
+        app.launch()
+        app.buttons["taskDemo.open"].tap()
+        return app
+    }
+
+    private func waitForText(_ app: XCUIApplication, _ expected: String, timeout: TimeInterval = 15) {
+        let status = app.staticTexts["demo.status"]
+        let condition = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", expected), object: status)
+        XCTAssertEqual(XCTWaiter.wait(for: [condition], timeout: timeout), .completed, "Actual: \(status.label)")
+    }
+}
