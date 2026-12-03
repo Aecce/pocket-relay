@@ -33,6 +33,11 @@ final class SecureTaskDemoTests: XCTestCase {
         for seq in 1...3 {
             XCTAssertEqual(reopened.staticTexts.matching(identifier: "demo.event.\(seq)").count, 1)
         }
+        reopened.buttons["demo.advance"].tap()
+        reopened.buttons["demo.checksum"].tap()
+        waitForText(reopened, "样本校验已完成", timeout: 15)
+        let result = reopened.staticTexts["demo.checksum.result"]
+        XCTAssertTrue(result.label.contains("14a110b04c7ba713ad23312093c2a5341ade5a256ac23cd5fa2549d8de6a9de2"))
     }
 
     private func launch(pin: String, reset: Bool = false) -> XCUIApplication {
