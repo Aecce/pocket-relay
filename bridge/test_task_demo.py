@@ -3,18 +3,22 @@ import hmac
 import json
 import shutil
 import socket
+import sqlite3
 import ssl
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 import uuid
 from pathlib import Path
 
-from task_demo import Demo, exchange
+from task_demo import Demo, checksum_sample, exchange
 
 BRIDGE = str(Path(__file__).with_name("task_demo.py"))
+DIGEST = "14a110b04c7ba713ad23312093c2a5341ade5a256ac23cd5fa2549d8de6a9de2"
+CHECKSUM = {"algorithm": "SHA-256", "sample_bytes": 94_208, "digest": DIGEST}
 
 
 class ProtocolTest(unittest.TestCase):
@@ -117,6 +121,64 @@ class ProtocolTest(unittest.TestCase):
                 demo.db.close()
 
 
+    def test_checksum_is_fixed_and_same_id_cannot_change_kind(self):
+        token = self.pair()
+        request = {"action": "start", "id": str(uuid.uuid4()), "token": token,
+                   "target": "windows", "kind": "checksum"}
+        self.assertEqual(self.demo.handle(dict(request, path="sample.txt")), {"error": "invalid_request"})
+        self.assertEqual(self.demo.handle(dict(request, target="linux")), {"error": "unsupported_target"})
+        with patch("task_demo.checksum_sample", wraps=checksum_sample) as compute:
+            self.assertEqual(self.demo.handle(request), self.demo.handle(request))
+            self.assertEqual(self.demo.handle(dict(request, kind="demo")), {"error": "kind_conflict"})
+            compute.assert_called_once()
+        read = {"action": "events", "id": request["id"], "token": token, "after": 0}
+        events = self.demo.handle(read)["events"]
+        self.assertEqual([e["stage"] for e in events], ["queued", "checksumming", "checksum_complete"])
+        self.assertEqual(events[-1]["result"], CHECKSUM)
+        self.assertEqual(self.demo.handle(dict(read, after=3))["events"], [])
+
+    def test_interrupted_checksum_does_not_run_after_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "receipts.sqlite3"
+            first = Demo(db_path=path)
+            token = first.handle({"action": "pair", "code": first.code})["token"]
+            task = str(uuid.uuid4())
+            start = {"action": "start", "id": task, "token": token, "kind": "checksum"}
+            try:
+                with patch("task_demo.checksum_sample", side_effect=KeyboardInterrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        first.handle(start)
+            finally:
+                first.db.close()
+            second = Demo(db_path=path)
+            try:
+                with patch("task_demo.checksum_sample") as compute:
+                    self.assertEqual(second.handle(start)["id"], task)
+                    compute.assert_not_called()
+                reply = second.handle({"action": "events", "id": task, "token": token, "after": 2})
+                self.assertEqual(reply["events"], [{"seq": 3, "stage": "interrupted"}])
+            finally:
+                second.db.close()
+
+    def test_version_06_receipt_migrates_without_losing_history(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "receipts.sqlite3"
+            task = str(uuid.uuid4())
+            db = sqlite3.connect(path)
+            with db:
+                db.execute("""CREATE TABLE tasks (id TEXT PRIMARY KEY, target TEXT NOT NULL, boot TEXT NOT NULL,
+                             started REAL NOT NULL, progress INTEGER NOT NULL DEFAULT 1)""")
+                db.execute("INSERT INTO tasks VALUES (?, 'linux', 'old-boot', 50, 3)", (task,))
+            db.close()
+            demo = Demo(db_path=path)
+            try:
+                token = demo.handle({"action": "pair", "code": demo.code})["token"]
+                reply = demo.handle({"action": "events", "id": task, "token": token, "after": 2})
+                self.assertEqual(reply["events"], [{"seq": 3, "stage": "finished"}])
+            finally:
+                demo.db.close()
+
+
 class TLSSubprocessTest(unittest.TestCase):
     def launch(self, *args):
         p = subprocess.Popen([sys.executable, BRIDGE, "--port", "0", *args],
@@ -178,6 +240,23 @@ class TLSSubprocessTest(unittest.TestCase):
         self.assertEqual(call(read), {"error": "not_paired"})
         new_token = call({"action": "pair", "code": code})["token"]
         self.assertEqual(call(dict(read, token=new_token))["events"], [{"seq": 2, "stage": "interrupted"}])
+
+    @unittest.skipUnless(shutil.which("openssl"), "OpenSSL not installed")
+    def test_checksum_result_survives_tls_bridge_restart(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        p, call, pin, code = self.launch("--state-dir", directory)
+        token = call({"action": "pair", "code": code})["token"]
+        task = str(uuid.uuid4())
+        start = {"action": "start", "token": token, "id": task, "target": "windows", "kind": "checksum"}
+        self.assertEqual(call(start)["kind"], "checksum")
+        # The app has not polled yet. The result is already committed to disk.
+        self.stop(p)
+        _, call, next_pin, _ = self.launch("--state-dir", directory)
+        self.assertEqual(next_pin, pin)
+        read = {"action": "events", "token": token, "id": task, "after": 2}
+        self.assertEqual(call(read, expected=pin)["events"],
+                         [{"seq": 3, "stage": "checksum_complete", "result": CHECKSUM}])
+        self.assertEqual(call(dict(read, after=3))["events"], [])
 
     @unittest.skipUnless(shutil.which("openssl"), "OpenSSL not installed")
     def test_encrypted_reconnect_and_certificate_mismatch(self):

@@ -1,4 +1,4 @@
-"""Pocket Relay secure LAN demo. This protocol cannot execute code or access files."""
+"""Pocket Relay secure LAN demo. Only built-in tasks; no user-provided code or file paths."""
 import argparse
 from contextlib import contextmanager
 import hashlib
@@ -21,7 +21,16 @@ from pocket_relay import bind_host
 MAX_FRAME = 4096
 STEPS = ((0, "queued"), (3, "working"), (8, "finished"))
 TARGETS = ("windows", "linux")
+KINDS = ("demo", "checksum")
+START_KEYS = {"action", "token", "id"}
 HEX = re.compile(r"[0-9a-f]+")
+FIXTURE = b"Pocket Relay sample v1\n" * 4096
+
+
+def checksum_sample():
+    """Hash a fixed in-memory sample, never client bytes or a client path."""
+    return {"algorithm": "SHA-256", "digest": hashlib.sha256(FIXTURE).hexdigest(),
+            "sample_bytes": len(FIXTURE)}
 
 
 def same_secret(supplied, expected):
@@ -62,6 +71,11 @@ class Demo:
             );
         """)
         with self.db:
+            columns = {row[1] for row in self.db.execute("PRAGMA table_info(tasks)")}
+            if "kind" not in columns:
+                self.db.execute("ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'demo'")
+            if "result" not in columns:
+                self.db.execute("ALTER TABLE tasks ADD COLUMN result TEXT")
             if re_pair:
                 self.db.execute("DELETE FROM pairing")
         row = self.db.execute("SELECT digest FROM pairing WHERE id=1").fetchone()
@@ -89,34 +103,57 @@ class Demo:
                 or not hmac.compare_digest(hashlib.sha256(token.encode("ascii")).hexdigest(), self.token_digest)):
             return {"error": "not_paired"}
         keys = set(payload)
-        if action == "start" and keys in ({"action", "token", "id"}, {"action", "token", "id", "target"}):
+        if action == "start" and START_KEYS <= keys <= START_KEYS | {"target", "kind"}:
             task = payload.get("id")
             target = payload.get("target", "windows")
+            kind = payload.get("kind", "demo")
             if target not in TARGETS:
                 return {"error": "invalid_target"}
+            if kind not in KINDS:
+                return {"error": "invalid_kind"}
             try:
                 if not isinstance(task, str) or len(task) != 36 or str(uuid.UUID(task)) != task:
                     return {"error": "invalid_id"}
             except ValueError:
                 return {"error": "invalid_id"}
-            existing = self.db.execute("SELECT target FROM tasks WHERE id = ?", (task,)).fetchone()
+            existing = self.db.execute("SELECT target, kind FROM tasks WHERE id = ?", (task,)).fetchone()
             if existing and existing[0] != target:
                 return {"error": "target_conflict"}
+            if existing and existing[1] != kind:
+                return {"error": "kind_conflict"}
+            if kind == "checksum" and target != "windows":
+                return {"error": "unsupported_target"}
             if not existing:
                 if self.db.execute("SELECT count(*) FROM tasks").fetchone()[0] >= 32:
                     return {"error": "task_limit"}
                 with self.db:
-                    self.db.execute("INSERT INTO tasks (id, target, boot, started) VALUES (?, ?, ?, ?)",
-                                    (task, target, self.boot, self.clock()))
-            return {"id": task, "target": target} if "target" in payload else {"id": task}
+                    self.db.execute("INSERT INTO tasks (id, target, boot, started, kind) VALUES (?, ?, ?, ?, ?)",
+                                    (task, target, self.boot, self.clock(), kind))
+                if kind == "checksum":
+                    self.run_checksum(task)
+            reply = {"id": task}
+            if "target" in payload:
+                reply["target"] = target
+            if "kind" in payload:
+                reply["kind"] = kind
+            return reply
         if action == "events" and keys == {"action", "token", "id", "after"}:
             task = payload.get("id")
             after = payload.get("after")
-            row = (self.db.execute("SELECT boot, started, progress FROM tasks WHERE id = ?", (task,)).fetchone()
+            row = (self.db.execute("SELECT boot, started, progress, kind, result FROM tasks WHERE id = ?", (task,)).fetchone()
                    if isinstance(task, str) else None)
             if row is None:
                 return {"error": "unknown_task"}
-            boot, started, progress = row
+            boot, started, progress, kind, result = row
+            if type(after) is not int or not 0 <= after <= len(STEPS):
+                return {"error": "invalid_cursor"}
+            if kind == "checksum":
+                stages = ["queued", "checksumming"][:progress]
+                if progress == 3:
+                    stages.append("checksum_complete" if result else "checksum_failed")
+                elif boot != self.boot:
+                    stages.append("interrupted")
+                return self.event_reply(task, after, stages, json.loads(result) if result else None)
             if boot == self.boot:
                 elapsed = self.clock() - started
                 latest = max(progress, sum(delay <= elapsed for delay, _ in STEPS))
@@ -128,11 +165,25 @@ class Demo:
                 stages = [stage for _, stage in STEPS[:progress]]
                 if progress < len(STEPS):
                     stages.append("interrupted")
-            if type(after) is not int or not 0 <= after <= len(STEPS):
-                return {"error": "invalid_cursor"}
-            return {"id": task, "events": [{"seq": i, "stage": stage}
-                                            for i, stage in enumerate(stages, 1) if i > after]}
+            return self.event_reply(task, after, stages)
         return {"error": "invalid_request"}
+
+    def run_checksum(self, task):
+        with self.db:
+            self.db.execute("UPDATE tasks SET progress = 2 WHERE id = ?", (task,))
+        try:
+            result = json.dumps(checksum_sample(), separators=(",", ":"))
+        except (ValueError, RuntimeError):
+            result = None
+        with self.db:
+            self.db.execute("UPDATE tasks SET progress = 3, result = ? WHERE id = ?", (result, task))
+
+    @staticmethod
+    def event_reply(task, after, stages, result=None):
+        events = [{"seq": seq, "stage": stage} for seq, stage in enumerate(stages, 1) if seq > after]
+        if result is not None and events and events[-1]["stage"] == "checksum_complete":
+            events[-1]["result"] = result
+        return {"id": task, "events": events}
 
 
 def exchange(conn, demo):
