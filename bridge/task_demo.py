@@ -1,5 +1,6 @@
 """Pocket Relay secure LAN demo. This protocol cannot execute code or access files."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import hmac
 import json
@@ -7,6 +8,7 @@ import re
 import secrets
 import socket
 import ssl
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -18,6 +20,7 @@ from pocket_relay import bind_host
 
 MAX_FRAME = 4096
 STEPS = ((0, "queued"), (3, "working"), (8, "finished"))
+TARGETS = ("windows", "linux")
 HEX = re.compile(r"[0-9a-f]+")
 
 
@@ -26,13 +29,43 @@ def same_secret(supplied, expected):
             and HEX.fullmatch(supplied) is not None and hmac.compare_digest(supplied, expected))
 
 
+@contextmanager
+def exclusive_directory(directory):
+    # Serialize bridge processes, including first-time certificate generation.
+    with (directory / "bridge.lock").open("a+b") as lock:
+        if not lock.tell():
+            lock.write(b"1")
+            lock.flush()
+        lock.seek(0)
+        if sys.platform == "win32":
+            import msvcrt
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
 class Demo:
-    def __init__(self, clock=time.monotonic):
+    def __init__(self, clock=time.monotonic, db_path=":memory:", re_pair=False):
         self.clock = clock
         self.code = secrets.token_hex(16)
         self.expires = clock() + 600
-        self.token = None
-        self.created = {}
+        self.boot = uuid.uuid4().hex
+        self.db = sqlite3.connect(db_path)
+        self.db.execute("PRAGMA synchronous = FULL")
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS pairing (id INTEGER PRIMARY KEY CHECK (id=1), digest TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS tasks (
+                id TEXT PRIMARY KEY, target TEXT NOT NULL, boot TEXT NOT NULL,
+                started REAL NOT NULL, progress INTEGER NOT NULL DEFAULT 1
+            );
+        """)
+        with self.db:
+            if re_pair:
+                self.db.execute("DELETE FROM pairing")
+        row = self.db.execute("SELECT digest FROM pairing WHERE id=1").fetchone()
+        self.token_digest = row[0] if row else None
 
     def handle(self, payload):
         if not isinstance(payload, dict):
@@ -41,36 +74,64 @@ class Demo:
         if action == "pair":
             if set(payload) != {"action", "code"}:
                 return {"error": "invalid_request"}
-            if self.token or self.clock() >= self.expires or not same_secret(payload.get("code"), self.code):
+            if self.token_digest or self.clock() >= self.expires or not same_secret(payload.get("code"), self.code):
                 return {"error": "pair_rejected"}
-            self.token = secrets.token_hex(32)
+            token = secrets.token_hex(32)
+            digest = hashlib.sha256(token.encode("ascii")).hexdigest()
+            with self.db:
+                self.db.execute("INSERT INTO pairing VALUES (1, ?)", (digest,))
+            self.token_digest = digest
             self.code = ""
-            return {"token": self.token}
-        if not self.token or not same_secret(payload.get("token"), self.token):
+            return {"token": token}
+        token = payload.get("token")
+        if (not self.token_digest or not isinstance(token, str) or len(token) != 64
+                or HEX.fullmatch(token) is None
+                or not hmac.compare_digest(hashlib.sha256(token.encode("ascii")).hexdigest(), self.token_digest)):
             return {"error": "not_paired"}
-        if action == "start" and set(payload) == {"action", "token", "id"}:
+        keys = set(payload)
+        if action == "start" and keys in ({"action", "token", "id"}, {"action", "token", "id", "target"}):
             task = payload.get("id")
+            target = payload.get("target", "windows")
+            if target not in TARGETS:
+                return {"error": "invalid_target"}
             try:
                 if not isinstance(task, str) or len(task) != 36 or str(uuid.UUID(task)) != task:
                     return {"error": "invalid_id"}
             except ValueError:
                 return {"error": "invalid_id"}
-            if task not in self.created:
-                if len(self.created) >= 32:
+            existing = self.db.execute("SELECT target FROM tasks WHERE id = ?", (task,)).fetchone()
+            if existing and existing[0] != target:
+                return {"error": "target_conflict"}
+            if not existing:
+                if self.db.execute("SELECT count(*) FROM tasks").fetchone()[0] >= 32:
                     return {"error": "task_limit"}
-                self.created[task] = self.clock()
-            return {"id": task}
-        if action == "events" and set(payload) == {"action", "token", "id", "after"}:
+                with self.db:
+                    self.db.execute("INSERT INTO tasks (id, target, boot, started) VALUES (?, ?, ?, ?)",
+                                    (task, target, self.boot, self.clock()))
+            return {"id": task, "target": target} if "target" in payload else {"id": task}
+        if action == "events" and keys == {"action", "token", "id", "after"}:
             task = payload.get("id")
             after = payload.get("after")
-            if not isinstance(task, str) or task not in self.created:
+            row = (self.db.execute("SELECT boot, started, progress FROM tasks WHERE id = ?", (task,)).fetchone()
+                   if isinstance(task, str) else None)
+            if row is None:
                 return {"error": "unknown_task"}
+            boot, started, progress = row
+            if boot == self.boot:
+                elapsed = self.clock() - started
+                latest = max(progress, sum(delay <= elapsed for delay, _ in STEPS))
+                if latest > progress:
+                    with self.db:
+                        self.db.execute("UPDATE tasks SET progress = ? WHERE id = ?", (latest, task))
+                stages = [stage for _, stage in STEPS[:latest]]
+            else:
+                stages = [stage for _, stage in STEPS[:progress]]
+                if progress < len(STEPS):
+                    stages.append("interrupted")
             if type(after) is not int or not 0 <= after <= len(STEPS):
                 return {"error": "invalid_cursor"}
-            elapsed = self.clock() - self.created[task]
-            events = [{"seq": i, "stage": stage} for i, (delay, stage) in enumerate(STEPS, 1)
-                      if i > after and delay <= elapsed]
-            return {"id": task, "events": events}
+            return {"id": task, "events": [{"seq": i, "stage": stage}
+                                            for i, stage in enumerate(stages, 1) if i > after]}
         return {"error": "invalid_request"}
 
 
@@ -98,30 +159,30 @@ def exchange(conn, demo):
             return
 
 
-def make_certificate(directory, openssl):
+def make_certificate(directory, openssl, days=1):
     cert, key = directory / "demo-cert.pem", directory / "demo-key.pem"
     subprocess.run(
         [openssl, "req", "-x509", "-nodes", "-newkey", "rsa:2048", "-sha256",
-         "-days", "1", "-subj", "/CN=Pocket Relay LAN Demo",
+         "-days", str(days), "-subj", "/CN=Pocket Relay LAN Demo",
          "-keyout", str(key), "-out", str(cert)],
         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True, timeout=15,
     )
     return cert, key
 
 
-def serve(bind, port, cert, key):
+def serve(bind, port, cert, key, demo):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(cert, key)
     fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
-    demo = Demo()
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         if sys.platform == "win32":
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         listener.bind((bind, port))
         listener.listen(8)
         print(f"READY {bind}:{listener.getsockname()[1]}", flush=True)
-        print(f"FINGERPRINT {fingerprint}\nPAIR {demo.code}", flush=True)
+        print(f"FINGERPRINT {fingerprint}", flush=True)
+        print(f"PAIR {demo.code}" if not demo.token_digest else "PAIR retained", flush=True)
         while True:
             conn, _ = listener.accept()
             with conn:
@@ -138,16 +199,38 @@ def main():
     parser.add_argument("--bind", type=bind_host, default="127.0.0.1")
     parser.add_argument("--port", type=int, default=48082)
     parser.add_argument("--openssl", default="openssl", help="OpenSSL executable for temporary certificates")
+    parser.add_argument("--state-dir", type=Path, help="Keep the TLS identity, pairing and task receipts here")
+    parser.add_argument("--re-pair", action="store_true", help="Replace the paired device; keep all task receipts")
     args = parser.parse_args()
+    if args.re_pair and args.state_dir is None:
+        parser.error("--re-pair requires --state-dir.")
     if not 0 <= args.port <= 65535:
         parser.error("Port must be 1–65535 (or 0 for a test port).")
     try:
-        with tempfile.TemporaryDirectory(prefix="pocket-relay-demo-") as directory:
-            cert, key = make_certificate(Path(directory), args.openssl)
-            serve(args.bind, args.port, cert, key)
+        if args.state_dir is None:
+            with tempfile.TemporaryDirectory(prefix="pocket-relay-demo-") as directory:
+                cert, key = make_certificate(Path(directory), args.openssl)
+                serve(args.bind, args.port, cert, key, Demo())
+        else:
+            args.state_dir.mkdir(mode=0o700, exist_ok=True)
+            with exclusive_directory(args.state_dir):
+                cert = args.state_dir / "demo-cert.pem"
+                key = args.state_dir / "demo-key.pem"
+                if not cert.exists() and not key.exists() and not (args.state_dir / "receipts.sqlite3").exists():
+                    with tempfile.TemporaryDirectory(dir=args.state_dir) as staging:
+                        c, k = make_certificate(Path(staging), args.openssl, days=365)
+                        k.replace(key)
+                        c.replace(cert)
+                if not cert.is_file() or not key.is_file():
+                    raise OSError("Incomplete TLS identity; do not discard an existing receipt database to repair it")
+                demo = Demo(db_path=args.state_dir / "receipts.sqlite3", re_pair=args.re_pair)
+                try:
+                    serve(args.bind, args.port, cert, key, demo)
+                finally:
+                    demo.db.close()
     except KeyboardInterrupt:
         return 0
-    except (OSError, subprocess.SubprocessError) as error:
+    except (OSError, sqlite3.Error, subprocess.SubprocessError) as error:
         print(f"Pocket Relay demo could not start: {error}", file=sys.stderr)
         return 1
 
