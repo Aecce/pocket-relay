@@ -2,7 +2,7 @@
 
 面向 iOS 15 的非官方原生 Codex 遥控器原型。不隶属于 OpenAI。
 
-目前版本只验证一件事：iOS App 能否在同一个可信 Wi-Fi 下收到 Windows 程序对一条随机测试消息的回执。另有离线模拟。**不登录 ChatGPT、不启动 Codex、不传输代码或凭据、不执行命令，也不走公网中继。** 这个明文 TCP 探针没有认证或加密，不可用来传真实任务。
+目前版本只验证一件事：iOS App 能否在同一个可信 Wi-Fi 下收到 Windows 程序对一条随机测试消息的回执。另有离线模拟。**不登录 ChatGPT、不启动 Codex、不传输代码或凭据，也不走公网中继。** 这个明文 TCP 探针没有认证或加密，不可用来传真实任务。
 
 ## 试一下 Wi-Fi 直连
 
@@ -15,6 +15,18 @@ py -3 bridge/pocket_relay.py --bind 192.168.1.10
 ```
 
 局域网地址仅限常见私有 IPv4（10/8、172.16/12、192.168/16）。省略 `--bind` 时只在本机回环监听，iPod 连不到。访客网络可能禁止设备互访。若拒绝过本地网络权限，可去 iOS「设置 → 隐私 → 本地网络」重新允许。
+
+## 保存多台主机与 SSH Linux 测试
+
+- 在 App 里选择 Windows 或 SSH Linux，填写 Windows 小程序的 IP 和端口，再填写名称并保存。记录仅保存在这台 iOS 设备上，不存密码、密钥或 SSH 凭据。选择保存项只填写连接信息，不自动联网。
+- 如需验证内网 Linux，先在 Windows 用现有 OpenSSH 配置验证某个主机别名能连接，且已核对并信任主机密钥。启动小程序时另加 `--ssh-target`，例如：
+
+```powershell
+py -3 bridge/pocket_relay.py --bind 192.168.1.10 --ssh-target lab-linux
+```
+
+- 只有 Windows 本地启动时才会尝试 SSH。它通过非交互模式运行固定的 Linux 类型和随机回执检查；不接受 App 提供的 SSH 命令、不关闭主机密钥验证。App 的 SSH Linux 选项只查询这次启动自检，**不是实时连通状态、Shell 或 Codex 控制**。要重新检查 SSH，在 Windows 重启小程序。
+- 未配置 SSH 或自检失败时，Windows 直连测试仍然可用。新 App 的 Windows 测试兼容上一版桥接程序；SSH Linux 状态需要新版桥接程序。
 
 ## 构建与测试
 
