@@ -47,7 +47,8 @@ jobs:
         run: |
           python3 -u bridge/pocket_relay.py > dist/probe.log 2>&1 &
           bridge_pid=$!
-          trap 'kill "$bridge_pid" 2>/dev/null || true' EXIT
+          demo_pid=""
+          trap 'kill "$bridge_pid" 2>/dev/null || true; if [ -n "$demo_pid" ]; then kill "$demo_pid" 2>/dev/null || true; fi' EXIT
           for i in {1..30}; do
             grep -q '^READY 127.0.0.1:48081$' dist/probe.log && break
             sleep 0.2
@@ -56,6 +57,28 @@ jobs:
           id="$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for k,ds in json.load(sys.stdin)["devices"].items() if ".iOS-" in k for d in ds if d.get("isAvailable") and d["name"].startswith("iPhone")))')"
           xcrun simctl bootstatus "$id" -b
           xcrun simctl list devices booted
+          umask 077
+          demo_log="$(mktemp)"
+          python3 -u bridge/task_demo.py > "$demo_log" 2>&1 &
+          demo_pid=$!
+          for i in {1..40}; do
+            grep -q '^PAIR [0-9a-f]\{32\}$' "$demo_log" && break
+            sleep 0.25
+          done
+          python3 - "$demo_log" <<'PYTEST'
+          import pathlib, re, sys
+          path = pathlib.Path(sys.argv[1])
+          data = path.read_text()
+          path.unlink()
+          pin = re.search(r"(?m)^FINGERPRINT ([0-9a-f]{64})$", data)
+          code = re.search(r"(?m)^PAIR ([0-9a-f]{32})$", data)
+          if not pin or not code or "READY 127.0.0.1:48082" not in data:
+              raise SystemExit("Disposable loopback TLS fixture failed to start")
+          pathlib.Path("UITests/TaskDemoFixture.swift").write_text(
+              'enum TaskDemoFixture { static let fingerprint = "' + pin[1] +
+              '"; static let code = "' + code[1] + '" }\n'
+          )
+          PYTEST
           xcodebuild -project PocketRelay.xcodeproj -scheme PocketRelay -destination "id=$id" -parallel-testing-enabled NO -resultBundlePath dist/UITests.xcresult test
       - uses: actions/upload-artifact@v4
         if: always()
