@@ -54,6 +54,8 @@ jobs:
           done
           grep -q '^READY 127.0.0.1:48081$' dist/probe.log || { cat dist/probe.log; exit 1; }
           id="$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for k,ds in json.load(sys.stdin)["devices"].items() if ".iOS-" in k for d in ds if d.get("isAvailable") and d["name"].startswith("iPhone")))')"
+          xcrun simctl bootstatus "$id" -b
+          xcrun simctl list devices booted
           xcodebuild -project PocketRelay.xcodeproj -scheme PocketRelay -destination "id=$id" -parallel-testing-enabled NO -resultBundlePath dist/UITests.xcresult test
       - uses: actions/upload-artifact@v4
         if: always()
