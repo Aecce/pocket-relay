@@ -2,7 +2,7 @@ name: iOS prototype
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, prototype/ios15]
   workflow_dispatch:
 permissions:
   contents: read
