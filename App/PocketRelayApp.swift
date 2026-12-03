@@ -15,6 +15,21 @@ private enum TestMode: String, CaseIterable, Identifiable {
     var id: Self { self }
 }
 
+private enum TargetKind: String, CaseIterable, Identifiable, Codable {
+    case windows = "Windows"
+    case linux = "SSH Linux"
+    var id: Self { self }
+    var wireVersion: String { self == .windows ? "1" : "2" }
+}
+
+private struct SavedTarget: Codable, Identifiable {
+    var id = UUID()
+    var name: String
+    let host: String
+    let port: String
+    let kind: TargetKind
+}
+
 private enum CheckPhase: Equatable {
     case ready, checking, result(String)
 
@@ -49,12 +64,14 @@ private struct ProbeEndpoint {
 @MainActor
 private final class LANProbe {
     private let connection: NWConnection
+    private let target: TargetKind
     private let nonce = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     private var timeout: Task<Void, Never>?
     private var completion: ((String) -> Void)?
     private var sent = false
 
-    init(endpoint: ProbeEndpoint) {
+    init(endpoint: ProbeEndpoint, target: TargetKind) {
+        self.target = target
         connection = NWConnection(host: .ipv4(endpoint.address), port: endpoint.port, using: .tcp)
     }
 
@@ -75,7 +92,7 @@ private final class LANProbe {
         switch state {
         case .ready where !sent:
             sent = true
-            connection.send(content: Data("PL1 \(nonce)\n".utf8), completion: .contentProcessed { [weak self] error in
+            connection.send(content: Data("PL\(target.wireVersion) \(nonce)\n".utf8), completion: .contentProcessed { [weak self] error in
                 Task { @MainActor in
                     if error != nil { self?.finish("未收到回执：发送失败") }
                     else { self?.receive() }
@@ -90,12 +107,16 @@ private final class LANProbe {
 
     private func receive() {
         guard completion != nil else { return }
-        let expected = Data("OK1 \(nonce)\n".utf8)
+        let expected = Data("OK\(target.wireVersion) \(nonce)\n".utf8)
+        let unavailable = Data("NO2 \(nonce)\n".utf8)
+        let target = self.target
         connection.receive(minimumIncompleteLength: expected.count, maximumLength: expected.count) {
             [weak self] data, _, _, error in
             Task { @MainActor in
                 if error == nil && data == expected {
-                    self?.finish("已收到 Windows 端测试回执")
+                    self?.finish(target == .windows ? "已收到 Windows 端测试回执" : "Windows 启动时的 SSH Linux 自检通过")
+                } else if error == nil && target == .linux && data == unavailable {
+                    self?.finish("Windows 尚无通过的 SSH Linux 自检")
                 } else {
                     self?.finish("未收到回执：回执不完整或不匹配")
                 }
@@ -121,7 +142,27 @@ struct ConnectionCheckView: View {
     @State private var host = ""
     @State private var port = "48081"
     @State private var probe: LANProbe?
-    private enum InputField: Hashable { case host, port }
+    @State private var target: TargetKind = .windows
+    @State private var profileName = ""
+    @State private var profileFeedback = ""
+    @State private var selectedID: UUID? = nil
+    @AppStorage private var profileData: Data
+
+    init() {
+        var store: UserDefaults? = nil
+        #if DEBUG && targetEnvironment(simulator)
+        if let id = ProcessInfo.processInfo.environment["POCKET_RELAY_UI_TEST_STORE"],
+           UUID(uuidString: id) != nil {
+            store = UserDefaults(suiteName: "io.github.aecce.pocketrelay.test." + id)
+        }
+        #endif
+        _profileData = AppStorage(wrappedValue: Data(), "savedTargets.v1", store: store)
+    }
+
+    private var profiles: [SavedTarget] {
+        (try? JSONDecoder().decode([SavedTarget].self, from: profileData)) ?? []
+    }
+    private enum InputField: Hashable { case host, port, name }
     @FocusState private var field: InputField?
 
     private let args = ProcessInfo.processInfo.arguments
@@ -146,8 +187,15 @@ struct ConnectionCheckView: View {
                     .onChange(of: mode) { _ in phase = .ready }
 
                     if mode == .lan {
-                        Text("在同一可信 Wi-Fi 下，输入 Windows 小程序显示的局域网地址。只发送测试消息，不会启动 Codex。")
+                        Text(target == .windows ? "输入 Windows 小程序在同一 Wi-Fi 上的地址。" : "仍填写 Windows 的地址。这里显示 Windows 小程序启动时的 Linux 自检结果，不会重新发起 SSH。")
                             .foregroundColor(.secondary)
+                        Picker("连接目标", selection: $target) {
+                            ForEach(TargetKind.allCases) { Text($0.rawValue).tag($0) }
+                        }
+                        .pickerStyle(.segmented)
+                        .disabled(phase == .checking)
+                        .onChange(of: target) { _ in phase = .ready }
+
                         TextField("Windows IPv4，例如 192.168.1.10", text: $host)
                             .keyboardType(.decimalPad)
                             .focused($field, equals: .host)
@@ -166,6 +214,8 @@ struct ConnectionCheckView: View {
                         .buttonStyle(.borderedProminent)
                         .disabled(phase == .checking)
                         .accessibilityIdentifier("connection.run")
+
+                    if mode == .lan { profileControls }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding()
@@ -186,6 +236,99 @@ struct ConnectionCheckView: View {
         }
     }
 
+    private var profileControls: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Divider()
+            Menu {
+                if profiles.isEmpty { Text("没有已保存的目标") }
+                ForEach(profiles) { profile in
+                    Button(profile.name) { select(profile) }
+                }
+            } label: {
+                Label("已保存的目标（\(profiles.count)）", systemImage: "bookmark")
+            }
+            .accessibilityIdentifier("targets.menu")
+
+            TextField("目标名称", text: $profileName)
+                .focused($field, equals: .name)
+                .submitLabel(.done)
+                .onSubmit { field = nil }
+                .accessibilityIdentifier("targets.name")
+
+            Button("保存当前目标", action: saveTarget)
+                .accessibilityIdentifier("targets.save")
+            if let selected = profiles.first(where: { $0.id == selectedID }) {
+                Button("删除：\(selected.name)", role: .destructive) {
+                    if persist(profiles.filter { $0.id != selected.id }) {
+                        selectedID = nil
+                        profileName = ""
+                        profileFeedback = "已删除"
+                    }
+                }
+                .accessibilityIdentifier("targets.delete")
+            }
+            if !profileFeedback.isEmpty {
+                Text(profileFeedback).accessibilityIdentifier("targets.feedback")
+            }
+        }
+        .disabled(phase == .checking)
+    }
+
+    private func persist(_ entries: [SavedTarget]) -> Bool {
+        guard let encoded = try? JSONEncoder().encode(entries) else {
+            profileFeedback = "保存失败"
+            return false
+        }
+        profileData = encoded
+        return true
+    }
+
+    private func saveTarget() {
+        field = nil
+        let name = profileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name.count <= 32 else {
+            profileFeedback = "请输入 1 到 32 个字符的名称"
+            return
+        }
+        let addressText = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let endpoint = ProbeEndpoint(host: addressText, port: port, allowLoopback: false) else {
+            profileFeedback = "只能保存局域网 IPv4 和有效端口"
+            return
+        }
+        let portText = String(endpoint.port.rawValue)
+        var rows = profiles
+        let index = rows.firstIndex { $0.host == addressText && $0.port == portText && $0.kind == target }
+        let existingID = index.map { rows[$0].id }
+        if rows.contains(where: { $0.id != existingID && $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
+            profileFeedback = "这个名称已被使用"
+            return
+        }
+        let entry: SavedTarget
+        if let index {
+            rows[index].name = name
+            entry = rows[index]
+        } else {
+            guard rows.count < 12 else { profileFeedback = "最多保存 12 个目标"; return }
+            entry = SavedTarget(name: name, host: addressText, port: portText, kind: target)
+            rows.append(entry)
+        }
+        if persist(rows) {
+            selectedID = entry.id
+            profileFeedback = "已保存"
+        }
+    }
+
+    private func select(_ profile: SavedTarget) {
+        field = nil
+        host = profile.host
+        port = profile.port
+        target = profile.kind
+        profileName = profile.name
+        selectedID = profile.id
+        phase = .ready
+        profileFeedback = "已选择：\(profile.name)"
+    }
+
     private func run() {
         field = nil
         if mode == .mock {
@@ -197,7 +340,7 @@ struct ConnectionCheckView: View {
             return
         }
         phase = .checking
-        let attempt = LANProbe(endpoint: endpoint)
+        let attempt = LANProbe(endpoint: endpoint, target: target)
         probe = attempt
         attempt.start { message in
             phase = .result(message)
