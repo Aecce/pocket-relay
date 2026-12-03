@@ -32,17 +32,33 @@ private struct DemoPayload: Encodable {
     var id: String? = nil
     var after: Int? = nil
     var target: String? = nil
+    var kind: String? = nil
+}
+
+private struct DemoChecksum: Decodable {
+    let algorithm: String
+    let digest: String
+    let sample_bytes: Int
+
+    var valid: Bool {
+        algorithm == "SHA-256" && sample_bytes == 94_208 &&
+            digest.count == 64 && digest.allSatisfy { "0123456789abcdef".contains($0) }
+    }
 }
 
 private struct DemoEvent: Decodable, Identifiable {
     let seq: Int
     let stage: String
+    let result: DemoChecksum?
     var id: Int { seq }
     var label: String {
         switch stage {
         case "queued": return "任务已接收"
         case "working": return "模拟任务运行中"
         case "finished": return "模拟任务已完成"
+        case "checksumming": return "桥接端正在计算 SHA-256"
+        case "checksum_complete": return "样本校验已完成"
+        case "checksum_failed": return "样本校验失败，未自动重跑"
         case "interrupted": return "桥接已重启，任务中断，未自动重跑"
         default: return "未知事件"
         }
@@ -55,6 +71,7 @@ private struct DemoReply: Decodable {
     var id: String?
     var events: [DemoEvent]?
     var target: String?
+    var kind: String?
 }
 
 private enum DemoNetworkError: Error { case connection, response, timedOut }
@@ -156,6 +173,7 @@ private struct SavedDemoSession: Codable {
     let token: String
     let taskID: String?
     let target: String
+    let kind: String?
 
     struct KeychainError: Error {
         let status: OSStatus
@@ -216,6 +234,7 @@ struct SecureTaskDemoView: View {
     @State private var pollRevision = 0
     @State private var executionTarget = "windows"
     @State private var targetLocked = false
+    @State private var taskKind = "demo"
     @State private var events: [DemoEvent] = []
     @State private var paused = false
     @State private var busy = false
@@ -224,7 +243,7 @@ struct SecureTaskDemoView: View {
     @State private var confirmForget = false
     @State private var status = "尚未配对"
 
-    private var terminal: Bool { ["finished", "interrupted"].contains(events.last?.stage ?? "") }
+    private var terminal: Bool { ["finished", "interrupted", "checksum_complete", "checksum_failed"].contains(events.last?.stage ?? "") }
 
     private var demoLoopback: Bool {
         #if DEBUG && targetEnvironment(simulator)
@@ -239,7 +258,7 @@ struct SecureTaskDemoView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                Text("仅演示任务进度。不会运行命令、连接 SSH 或启动 Codex。")
+                Text("仅支持内置模拟任务和样本校验。不会运行用户命令、连接 SSH 或启动 Codex。")
                     .foregroundColor(.secondary)
                 Text(status).accessibilityIdentifier("demo.status")
                 if !storageAvailable {
@@ -262,8 +281,14 @@ struct SecureTaskDemoView: View {
                         Text("任务编号：\(taskID)").font(.caption).accessibilityIdentifier("demo.task.id")
                     }
                     if !terminal {
-                        Button(targetLocked ? "重发同一任务" : "开始模拟任务", action: start)
-                            .accessibilityIdentifier("demo.start")
+                        Button(targetLocked ? "重发同一任务" : "开始模拟任务") {
+                            start(kind: targetLocked ? taskKind : "demo")
+                        }
+                        .accessibilityIdentifier("demo.start")
+                        if !targetLocked && executionTarget == "windows" {
+                            Button("计算内置样本 SHA-256") { start(kind: "checksum") }
+                                .accessibilityIdentifier("demo.checksum")
+                        }
                     }
                     if submitted && !terminal {
                         Button(paused ? "恢复并补看进度" : "暂停接收进度") { paused.toggle() }
@@ -271,7 +296,14 @@ struct SecureTaskDemoView: View {
                     }
                     ForEach(events) { event in Text(event.label).accessibilityIdentifier("demo.event.\(event.seq)") }
                     if terminal {
+                        if let result = events.last?.result {
+                            Text("SHA-256：\(result.digest)")
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                                .accessibilityIdentifier("demo.checksum.result")
+                        }
                         Button("准备下一条", action: advance)
+                            .accessibilityIdentifier("demo.advance")
                     }
                     Button("忘记本机配对", role: .destructive) { confirmForget = true }
                 }
@@ -304,7 +336,12 @@ struct SecureTaskDemoView: View {
                     }
                     let fresh = reply.events ?? []
                     guard reply.error == nil, reply.id == id,
-                          fresh.enumerated().allSatisfy({ $0.element.seq == cursor + $0.offset + 1 }) else {
+                          fresh.enumerated().allSatisfy({ offset, event in
+                              event.seq == cursor + offset + 1 &&
+                                  (event.stage == "checksum_complete"
+                                      ? taskKind == "checksum" && event.result?.valid == true
+                                      : event.result == nil)
+                          }) else {
                         status = "无法读取这个任务"
                         return
                     }
@@ -350,6 +387,8 @@ struct SecureTaskDemoView: View {
                                                   fingerprint: saved.fingerprint, allowLoopback: demoLoopback),
                   saved.token.count == 64, saved.token.allSatisfy({ "0123456789abcdef".contains($0) }),
                   ["windows", "linux"].contains(saved.target),
+                  ["demo", "checksum"].contains(saved.kind ?? "demo"),
+                  saved.kind != "checksum" || saved.target == "windows",
                   saved.taskID.map({ UUID(uuidString: $0)?.uuidString.lowercased() == $0 }) ?? true else {
                 status = "本地配对记录无效，未建立连接"
                 return
@@ -361,6 +400,7 @@ struct SecureTaskDemoView: View {
             token = saved.token
             pairingCode = ""
             executionTarget = saved.target
+            taskKind = saved.kind ?? "demo"
             if let id = saved.taskID {
                 taskID = id
                 targetLocked = true
@@ -375,9 +415,9 @@ struct SecureTaskDemoView: View {
         }
     }
 
-    private func save(token: String, id: String?, destination: String) throws {
+    private func save(token: String, id: String?, destination: String, kind: String? = nil) throws {
         try SavedDemoSession(host: host, port: port, fingerprint: fingerprint,
-                             token: token, taskID: id, target: destination)
+                             token: token, taskID: id, target: destination, kind: kind)
             .save(account: storageAccount)
     }
 
@@ -385,6 +425,7 @@ struct SecureTaskDemoView: View {
         taskID = UUID().uuidString.lowercased()
         submitted = false
         targetLocked = false
+        taskKind = "demo"
         events = []
         paused = false
     }
@@ -449,23 +490,29 @@ struct SecureTaskDemoView: View {
         }
     }
 
-    private func start() {
+    private func start(kind: String) {
         guard let endpoint, let token else { return }
         let id = taskID
         let destination = executionTarget
-        do { try save(token: token, id: id, destination: destination) }
+        do { try save(token: token, id: id, destination: destination, kind: kind) }
         catch {
             status = "未能保存任务编号，本次没有提交"
             return
         }
         busy = true
         targetLocked = true
+        taskKind = kind
         Task {
             defer { busy = false }
             do {
-                let reply = try await DemoConnection(endpoint).call(.init(action: "start", token: token, id: id, target: destination))
-                guard reply.error == nil, reply.id == id, reply.target == destination else {
-                    status = reply.error == "target_conflict" ? "任务编号已绑定其他目标，未重跑" : "未能提交任务"
+                let reply = try await DemoConnection(endpoint).call(
+                    .init(action: "start", token: token, id: id, target: destination,
+                          kind: kind == "demo" ? nil : kind)
+                )
+                guard reply.error == nil, reply.id == id, reply.target == destination,
+                      kind == "demo" || reply.kind == kind else {
+                    status = ["target_conflict", "kind_conflict"].contains(reply.error ?? "")
+                        ? "任务编号已经绑定，未重跑" : "未能提交任务"
                     return
                 }
                 pollRevision += 1
