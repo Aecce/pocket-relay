@@ -1,0 +1,151 @@
+"""Opt-in local Codex app-server probe. Not exposed on the Pocket Relay LAN port.
+
+On a personal test machine, with an explicitly selected Codex executable:
+  python bridge/codex_session_probe.py --codex-exe PATH --workspace DIRECTORY
+
+Only initializes and lists saved session IDs for the given workspace. Does not
+start or resume a session, send a prompt, or approve anything. The official
+app-server uses its own existing configuration; this probe handles no login.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+from queue import Empty, Queue
+import subprocess
+from threading import Thread
+
+MAX_LINE = 1024 * 1024
+MAX_FRAMES = 128
+PAGE_SIZE = 10
+
+
+class ProbeError(Exception):
+    """Safe local diagnostic; never includes provider payloads or stderr."""
+
+
+def _send(pipe, message):
+    pipe.write(json.dumps(message, separators=(",", ":")).encode("utf-8") + b"\n")
+    pipe.flush()
+
+
+def _reply(pipe, request_id):
+    for _ in range(MAX_FRAMES):
+        line = pipe.readline(MAX_LINE + 1)
+        if not line:
+            raise ProbeError("Codex closed stdout before replying")
+        if len(line) > MAX_LINE or not line.endswith(b"\n"):
+            raise ProbeError("Invalid Codex frame length")
+        try:
+            frame = json.loads(line)
+        except (ValueError, UnicodeError, RecursionError):
+            raise ProbeError("Invalid Codex JSON") from None
+        if not isinstance(frame, dict):
+            raise ProbeError("Invalid Codex response")
+        if "method" in frame:
+            if "id" in frame:
+                raise ProbeError("Unexpected server request; no action approved")
+            continue
+        if type(frame.get("id")) is not int or frame["id"] != request_id:
+            raise ProbeError("Unexpected Codex response ID")
+        if "error" in frame:
+            raise ProbeError("Codex rejected the initialize or list request")
+        result = frame.get("result")
+        if not isinstance(result, dict):
+            raise ProbeError("Missing Codex result")
+        return result
+    raise ProbeError("Too many Codex frames before reply")
+
+
+def _exchange(proc, workspace):
+    _send(proc.stdin, {"id": 1, "method": "initialize", "params": {
+        "clientInfo": {"name": "pocket_relay", "title": "Pocket Relay", "version": "0.8.0"}
+    }})
+    _reply(proc.stdout, 1)
+    _send(proc.stdin, {"method": "initialized"})
+    _send(proc.stdin, {"id": 2, "method": "thread/list", "params": {
+        "cwd": str(workspace), "currentAccountOnly": True, "archived": False, "limit": PAGE_SIZE
+    }})
+    result = _reply(proc.stdout, 2)
+    rows = result.get("data")
+    if not isinstance(rows, list) or len(rows) > PAGE_SIZE:
+        raise ProbeError("Invalid Codex session list")
+    session_ids = []
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("cwd"), str):
+            raise ProbeError("Invalid Codex session metadata")
+        folder = row["cwd"]
+        if not os.path.isabs(folder) or os.path.normcase(os.path.normpath(folder)) != os.path.normcase(str(workspace)):
+            raise ProbeError("Codex returned a session outside the requested workspace")
+        sid = row.get("id")
+        if not isinstance(sid, str) or not sid or len(sid) > 128 or not all(
+            c.isascii() and (c.isalnum() or c in "-_") for c in sid
+        ) or sid in session_ids:
+            raise ProbeError("Invalid Codex session ID")
+        session_ids.append(sid)
+    return session_ids
+
+
+def _probe(argv, workspace, timeout=8):
+    try:
+        proc = subprocess.Popen(argv, cwd=workspace, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, shell=False)
+    except OSError:
+        raise ProbeError("Could not start the selected Codex executable") from None
+    outcome = Queue(maxsize=1)
+
+    def exchange():
+        try:
+            outcome.put(_exchange(proc, workspace))
+        except ProbeError as exc:
+            outcome.put(exc)
+        except (OSError, ValueError):
+            outcome.put(ProbeError("Codex pipe failed"))
+
+    worker = Thread(target=exchange, daemon=True)
+    worker.start()
+    try:
+        try:
+            result = outcome.get(timeout=timeout)
+        except Empty:
+            raise ProbeError("Codex session-list probe timed out") from None
+        if isinstance(result, ProbeError):
+            raise result
+        return result
+    finally:
+        # Own only this process. Do not contact or stop other Codex instances.
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        worker.join(timeout=1)
+        if not worker.is_alive():
+            proc.stdin.close()
+            proc.stdout.close()
+
+
+def list_saved_session_ids(codex_exe, workspace, timeout=8):
+    exe = Path(codex_exe).resolve(strict=True)
+    folder = Path(workspace).resolve(strict=True)
+    if not exe.is_file() or (os.name == "nt" and exe.suffix.lower() != ".exe"):
+        raise ProbeError("Choose a Codex executable file (.exe on Windows)")
+    if not folder.is_dir():
+        raise ProbeError("Choose an existing workspace directory")
+    return _probe([str(exe), "app-server", "--listen", "stdio://"], folder, timeout)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--codex-exe", required=True)
+    parser.add_argument("--workspace", required=True)
+    args = parser.parse_args()
+    try:
+        session_ids = list_saved_session_ids(args.codex_exe, args.workspace)
+    except ProbeError as exc:
+        parser.exit(1, f"{exc}\n")
+    except (OSError, RuntimeError):
+        parser.exit(1, "Cannot resolve the selected executable or workspace\n")
+    print(json.dumps({"sessionIds": session_ids}))
+
+
+if __name__ == "__main__":
+    main()

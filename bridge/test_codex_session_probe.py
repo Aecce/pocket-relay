@@ -1,0 +1,94 @@
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from codex_session_probe import ProbeError, _probe, list_saved_session_ids
+
+
+FAKE = r"""
+import json, pathlib, sys, time
+def read():
+    return json.loads(sys.stdin.readline())
+def send(frame):
+    print(json.dumps(frame), flush=True)
+mode = sys.argv[1]
+first = read()
+assert first["method"] == "initialize" and first["id"] == 1
+assert first["params"]["clientInfo"]["name"] == "pocket_relay"
+if mode == "slow":
+    time.sleep(15)
+if mode == "bad-json":
+    print("not json", flush=True)
+    sys.exit(0)
+if mode == "approval":
+    send({"id": 88, "method": "item/commandExecution/requestApproval"})
+    sys.exit(0)
+send({"id": 1, "result": {"userAgent": "fixture"}})
+assert read() == {"method": "initialized"}
+request = read()
+assert request == {"id": 2, "method": "thread/list", "params": {
+    "cwd": str(pathlib.Path.cwd()), "currentAccountOnly": True, "archived": False, "limit": 10}}
+if mode == "denied":
+    send({"id": 2, "error": {"code": -32602, "message": "do-not-leak-this"}})
+    sys.exit(0)
+if mode == "wrong-id":
+    send({"id": 9, "result": {"data": []}})
+    sys.exit(0)
+send({"method": "account/updated", "params": {"fixture": True}})
+work = pathlib.Path.cwd()
+folder = str(work.parent if mode == "outside" else work)
+row = {"id": "fixture-session-1", "cwd": folder, "preview": "not part of the output"}
+send({"id": 2, "result": {"data": [] if mode == "empty" else [row], "nextCursor": None}})
+if sys.stdin.readline():
+    raise AssertionError("Unexpected additional request")
+"""
+
+
+class SessionProbeTests(unittest.TestCase):
+    def run_fixture(self, mode, timeout=8):
+        with tempfile.TemporaryDirectory() as folder:
+            return _probe([sys.executable, "-u", "-c", FAKE, mode],
+                          Path(folder).resolve(), timeout=timeout)
+
+    def test_handshake_and_scoped_list_return_ids_only(self):
+        self.assertEqual(self.run_fixture("ok"), ["fixture-session-1"])
+
+    def test_empty_list_is_success(self):
+        self.assertEqual(self.run_fixture("empty"), [])
+
+    def test_invalid_json_fails(self):
+        with self.assertRaisesRegex(ProbeError, "Invalid Codex JSON"):
+            self.run_fixture("bad-json")
+
+    def test_unsolicited_server_request_is_not_approved(self):
+        with self.assertRaisesRegex(ProbeError, "no action approved"):
+            self.run_fixture("approval")
+
+    def test_other_workspace_is_rejected(self):
+        with self.assertRaisesRegex(ProbeError, "outside the requested workspace"):
+            self.run_fixture("outside")
+
+    def test_error_details_are_not_exposed(self):
+        with self.assertRaisesRegex(ProbeError, "rejected") as cm:
+            self.run_fixture("denied")
+        self.assertNotIn("do-not-leak-this", str(cm.exception))
+
+    def test_wrong_response_id_fails(self):
+        with self.assertRaisesRegex(ProbeError, "response ID"):
+            self.run_fixture("wrong-id")
+
+    def test_stalled_process_times_out(self):
+        with self.assertRaisesRegex(ProbeError, "timed out"):
+            self.run_fixture("slow", timeout=0.35)
+
+    def test_entrypoint_uses_fixed_no_shell_arguments(self):
+        with tempfile.TemporaryDirectory() as folder:
+            parent = Path(folder).resolve()
+            fake_exe = parent / "fixture.exe"
+            fake_exe.touch()
+            with patch("codex_session_probe._probe", return_value=[]) as probe:
+                self.assertEqual(list_saved_session_ids(fake_exe, parent), [])
+            probe.assert_called_once_with(
+                [str(fake_exe), "app-server", "--listen", "stdio://"], parent, 8)
