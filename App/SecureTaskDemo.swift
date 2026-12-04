@@ -3,6 +3,7 @@ import Foundation
 import Network
 import Security
 import SwiftUI
+import UIKit
 
 private struct DemoEndpoint {
     let address: IPv4Address
@@ -242,6 +243,7 @@ struct SecureTaskDemoView: View {
     @State private var storageAvailable = false
     @State private var confirmForget = false
     @State private var status = "尚未配对"
+    @State private var copiedChecksum = false
 
     private var terminal: Bool { ["finished", "interrupted", "checksum_complete", "checksum_failed"].contains(events.last?.stage ?? "") }
 
@@ -301,6 +303,11 @@ struct SecureTaskDemoView: View {
                                 .font(.system(.caption, design: .monospaced))
                                 .textSelection(.enabled)
                                 .accessibilityIdentifier("demo.checksum.result")
+                            Button(copiedChecksum ? "已复制 SHA-256" : "复制 SHA-256") {
+                                UIPasteboard.general.string = result.digest
+                                copiedChecksum = true
+                            }
+                            .accessibilityIdentifier("demo.checksum.copy")
                         }
                         Button("准备下一条", action: advance)
                             .accessibilityIdentifier("demo.advance")
@@ -422,6 +429,7 @@ struct SecureTaskDemoView: View {
     }
 
     private func clearTask() {
+        copiedChecksum = false
         taskID = UUID().uuidString.lowercased()
         submitted = false
         targetLocked = false
