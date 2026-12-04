@@ -44,6 +44,15 @@ final class SecureTaskDemoTests: XCTestCase {
         waitForText(reopened, "样本校验已完成", timeout: 15)
         let result = reopened.staticTexts["demo.checksum.result"]
         XCTAssertTrue(result.label.contains("14a110b04c7ba713ad23312093c2a5341ade5a256ac23cd5fa2549d8de6a9de2"))
+        let copy = reopened.buttons["demo.checksum.copy"]
+        XCTAssertTrue(copy.waitForExistence(timeout: 12))
+        XCTAssertEqual(copy.label, "复制 SHA-256")
+        copy.tap()
+        let copied = reopened.buttons.matching(identifier: "demo.checksum.copy")
+            .matching(NSPredicate(format: "label == %@", "已复制 SHA-256")).firstMatch
+        XCTAssertTrue(copied.waitForExistence(timeout: 15))
+        reopened.buttons["demo.advance"].tap()
+        XCTAssertFalse(copy.exists)
     }
 
     private func launch(pin: String, reset: Bool = false) -> XCUIApplication {
