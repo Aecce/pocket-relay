@@ -471,8 +471,12 @@ struct SecureTaskDemoView: View {
     @ViewBuilder
     private var sessionExamplesSection: some View {
         if let sessionExamples {
-            Text("Codex 会话示例（非真实会话）")
+            Text("Codex 会话示例（模拟数据，最多 10 条）")
                 .accessibilityIdentifier("demo.sessions.heading")
+            if sessionExamples.isEmpty {
+                Text("这个测试工作区没有会话")
+                    .accessibilityIdentifier("demo.sessions.empty")
+            }
             ForEach(sessionExamples, id: \.self) { entry in
                 Text(entry).font(.system(.caption, design: .monospaced))
             }
@@ -482,7 +486,7 @@ struct SecureTaskDemoView: View {
             Button("查看 Windows 测试会话", action: readSessionExamples)
                 .accessibilityIdentifier("demo.sessions.open")
             if sessionError {
-                Text("未能读取测试会话。桥接版本过旧或连接已失效。")
+                Text("未能读取测试会话。请检查桥接版本和连接后重试。")
                     .accessibilityIdentifier("demo.sessions.error")
             }
         }
@@ -497,10 +501,13 @@ struct SecureTaskDemoView: View {
             do {
                 let reply = try await DemoConnection(endpoint).call(.init(action: "session_examples", token: token))
                 guard reply.error == nil, reply.token == nil, let entries = reply.session_ids,
-                      !entries.isEmpty, entries.count <= 10, Set(entries).count == entries.count,
+                      entries.count <= 10, Set(entries).count == entries.count,
                       entries.allSatisfy({ id in
-                          id.hasPrefix("fixture-session-") && id.count == 19 &&
-                              id.suffix(3).allSatisfy { "0123456789".contains($0) }
+                          let bytes = id.utf8
+                          return !bytes.isEmpty && bytes.count <= 128 && bytes.allSatisfy {
+                              (48...57).contains($0) || (65...90).contains($0) ||
+                                  (97...122).contains($0) || $0 == 45 || $0 == 95
+                          }
                       }) else {
                     sessionError = true
                     return
