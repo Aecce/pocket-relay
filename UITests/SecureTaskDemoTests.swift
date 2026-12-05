@@ -18,6 +18,12 @@ final class SecureTaskDemoTests: XCTestCase {
         let app = launch(pin: TaskDemoFixture.fingerprint)
         app.buttons["demo.pair"].tap()
         waitForText(app, "已配对")
+        app.buttons["demo.sessions.open"].tap()
+        XCTAssertTrue(app.staticTexts["demo.sessions.heading"].waitForExistence(timeout: 20))
+        XCTAssertTrue(app.staticTexts["fixture-session-001"].exists)
+        XCTAssertTrue(app.staticTexts["fixture-session-002"].exists)
+        app.buttons["demo.sessions.close"].tap()
+        XCTAssertFalse(app.staticTexts["demo.sessions.heading"].exists)
         app.buttons["demo.start"].tap()
         let pause = app.buttons["demo.pause"]
         XCTAssertTrue(pause.waitForExistence(timeout: 12))
