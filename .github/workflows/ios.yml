@@ -59,7 +59,7 @@ jobs:
           xcrun simctl list devices booted
           umask 077
           demo_log="$(mktemp)"
-          python3 -u bridge/task_demo.py > "$demo_log" 2>&1 &
+          python3 -u bridge/session_list_fixture.py > "$demo_log" 2>&1 &
           demo_pid=$!
           for i in {1..40}; do
             grep -q '^PAIR [0-9a-f]\{32\}$' "$demo_log" && break
