@@ -1,0 +1,76 @@
+name: iOS 15.2 smoke
+on:
+  push:
+    branches: [verify/ios15-2]
+    paths: [.github/workflows/ios15-smoke.yml]
+permissions:
+  contents: read
+jobs:
+  ios15-smoke:
+    runs-on: macos-26
+    timeout-minutes: 35
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      RUNTIME: com.apple.CoreSimulator.SimRuntime.iOS-15-2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Provision exactly iOS 15.2
+        timeout-minutes: 17
+        run: |
+          xcodebuild -version
+          df -h .
+          find_runtime() {
+            xcrun simctl list runtimes -j | jq -e --arg id "$RUNTIME" '.runtimes[] | select(.identifier == $id and .isAvailable == true and .version == "15.2" and .buildversion == "19C51")'
+          }
+          if ! find_runtime; then
+            xcodebuild -downloadPlatform iOS -buildVersion 15.2
+            find_runtime
+          fi
+      - name: Boot compact iPhone on iOS 15.2
+        timeout-minutes: 5
+        run: |
+          id="$(xcrun simctl create 'Pocket Relay iOS 15.2' com.apple.CoreSimulator.SimDeviceType.iPhone-SE-2nd-generation "$RUNTIME")"
+          xcrun simctl bootstatus "$id" -b
+          xcrun simctl list devices booted -j | jq -e --arg runtime "$RUNTIME" --arg id "$id" '.devices[$runtime][] | select(.udid == $id and .state == "Booted") | {name, udid, state}'
+          echo "POCKET_SIM_ID=$id" >> "$GITHUB_ENV"
+      - name: Build and test the paired list
+        timeout-minutes: 11
+        run: |
+          if ! command -v xcodegen >/dev/null; then brew install xcodegen; fi
+          xcodegen generate
+          mkdir -p dist
+          umask 077
+          demo_log="$(mktemp)"
+          python3 -u bridge/session_list_fixture.py > "$demo_log" 2>&1 &
+          demo_pid=$!
+          trap 'kill "$demo_pid" 2>/dev/null || true; rm -f "$demo_log"' EXIT
+          for i in {1..40}; do
+            grep -q '^PAIR [0-9a-f]\{32\}$' "$demo_log" && break
+            sleep 0.25
+          done
+          python3 - "$demo_log" <<'PYTEST'
+          import pathlib, re, sys
+          path = pathlib.Path(sys.argv[1])
+          data = path.read_text()
+          path.unlink()
+          pin = re.search(r"(?m)^FINGERPRINT ([0-9a-f]{64})$", data)
+          code = re.search(r"(?m)^PAIR ([0-9a-f]{32})$", data)
+          if not pin or not code or "READY 127.0.0.1:48082" not in data:
+              raise SystemExit("Disposable loopback TLS fixture failed to start")
+          pathlib.Path("UITests/TaskDemoFixture.swift").write_text(
+              'enum TaskDemoFixture { static let fingerprint = "' + pin[1] +
+              '"; static let code = "' + code[1] + '" }\n'
+          )
+          PYTEST
+          xcodebuild -project PocketRelay.xcodeproj -scheme PocketRelay \
+            -destination "platform=iOS Simulator,id=$POCKET_SIM_ID" \
+            -parallel-testing-enabled NO -resultBundlePath dist/iOS15Smoke.xcresult \
+            -only-testing:PocketRelayUITests/SecureTaskDemoTests/testPinnedPairingAndResume test
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: PocketRelay-iOS15-smoke
+          path: dist/iOS15Smoke.xcresult
+          if-no-files-found: ignore
