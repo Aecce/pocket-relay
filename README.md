@@ -56,11 +56,16 @@ App 可选择 Windows 或 Linux（模拟 SSH），两者都只推进内置模拟
 After encrypted pairing, **查看 Windows 测试会话** reads two fixed example IDs
 from the bridge. It does not expose the host's Codex history, start Codex,
 resume a session, or submit a prompt. The examples exercise the actual paired
-transport and the iOS list independently of the provider.
+transport without requiring a provider. In automated tests only, a separate
+loopback fixture runs a synthetic app-server subprocess through the same
+paired list request. It checks that an empty page is a normal result, the iOS
+list accepts provider-shaped IDs, and only IDs leave the bridge. Names,
+previews, working directories, local paths and cursors are not forwarded.
+A row outside the selected workspace fails closed instead of being shown.
 
 The separate, manually invoked `bridge/codex_session_probe.py` is a local-only
 app-server adapter. It currently reads at most the first 10 session IDs for
-one explicitly chosen workspace. It is not connected to the preview above.
+one explicitly chosen workspace. The normal bridge never runs this adapter or launches Codex.
 
 ### Verified baseline
 
