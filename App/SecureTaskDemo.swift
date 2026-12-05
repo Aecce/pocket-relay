@@ -71,6 +71,7 @@ private struct DemoReply: Decodable {
     var token: String?
     var id: String?
     var events: [DemoEvent]?
+    var session_ids: [String]?
     var target: String?
     var kind: String?
 }
@@ -244,6 +245,8 @@ struct SecureTaskDemoView: View {
     @State private var confirmForget = false
     @State private var status = "尚未配对"
     @State private var copiedChecksum = false
+    @State private var sessionExamples: [String]?
+    @State private var sessionError = false
 
     private var terminal: Bool { ["finished", "interrupted", "checksum_complete", "checksum_failed"].contains(events.last?.stage ?? "") }
 
@@ -260,7 +263,7 @@ struct SecureTaskDemoView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                Text("仅支持内置模拟任务和样本校验。不会运行用户命令、连接 SSH 或启动 Codex。")
+                Text("仅支持内置模拟任务、样本校验和测试会话列表。不会运行用户命令、连接 SSH 或启动 Codex。")
                     .foregroundColor(.secondary)
                 Text(status).accessibilityIdentifier("demo.status")
                 if !storageAvailable {
@@ -273,6 +276,7 @@ struct SecureTaskDemoView: View {
                     SecureField("一次性配对码", text: $pairingCode).textInputAutocapitalization(.never).autocorrectionDisabled()
                     Button("配对", action: pair).accessibilityIdentifier("demo.pair")
                 } else {
+                    sessionExamplesSection
                     Picker("模拟目标", selection: $executionTarget) {
                         Text("Windows").tag("windows")
                         Text("Linux（模拟 SSH）").tag("linux")
@@ -450,6 +454,8 @@ struct SecureTaskDemoView: View {
     }
 
     private func forget() {
+        sessionExamples = nil
+        sessionError = false
         do { try SavedDemoSession.remove(account: storageAccount) }
         catch {
             status = "未能清除本机配对"
@@ -460,6 +466,50 @@ struct SecureTaskDemoView: View {
         token = nil
         pairingCode = ""
         status = "尚未配对"
+    }
+
+    @ViewBuilder
+    private var sessionExamplesSection: some View {
+        if let sessionExamples {
+            Text("Codex 会话示例（非真实会话）")
+                .accessibilityIdentifier("demo.sessions.heading")
+            ForEach(sessionExamples, id: \.self) { entry in
+                Text(entry).font(.system(.caption, design: .monospaced))
+            }
+            Button("收起测试会话") { self.sessionExamples = nil }
+                .accessibilityIdentifier("demo.sessions.close")
+        } else {
+            Button("查看 Windows 测试会话", action: readSessionExamples)
+                .accessibilityIdentifier("demo.sessions.open")
+            if sessionError {
+                Text("未能读取测试会话。桥接版本过旧或连接已失效。")
+                    .accessibilityIdentifier("demo.sessions.error")
+            }
+        }
+    }
+
+    private func readSessionExamples() {
+        guard !busy, let endpoint, let token else { return }
+        sessionError = false
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                let reply = try await DemoConnection(endpoint).call(.init(action: "session_examples", token: token))
+                guard reply.error == nil, reply.token == nil, let entries = reply.session_ids,
+                      !entries.isEmpty, entries.count <= 10, Set(entries).count == entries.count,
+                      entries.allSatisfy({ id in
+                          id.hasPrefix("fixture-session-") && id.count == 19 &&
+                              id.suffix(3).allSatisfy { "0123456789".contains($0) }
+                      }) else {
+                    sessionError = true
+                    return
+                }
+                sessionExamples = entries
+            } catch {
+                sessionError = true
+            }
+        }
     }
 
     private func pair() {
