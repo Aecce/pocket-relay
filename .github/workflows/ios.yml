@@ -25,7 +25,14 @@ jobs:
             xcrun simctl list runtimes -j | jq -e --arg id "$RUNTIME" '.runtimes[] | select(.identifier == $id and .isAvailable == true and .version == "15.2" and .buildversion == "19C51")'
           }
           if ! find_runtime; then
-            xcodebuild -downloadPlatform iOS -buildVersion 15.2
+            xcodes version
+            NO_COLOR=1 xcodes runtimes </dev/null | tee "$RUNNER_TEMP/xcodes-runtimes.txt"
+            if ! grep -E '^[[:space:]]*(iOS[[:space:]]+)?15\.2([[:space:]]|\(|$)' "$RUNNER_TEMP/xcodes-runtimes.txt"; then
+              echo "::error::Exact iOS 15.2 is not listed by Xcodes; no runtime archive downloaded."
+              exit 1
+            fi
+            sudo -n true
+            xcodes runtimes install "iOS 15.2" </dev/null
             find_runtime
           fi
       - name: Boot compact iPhone on iOS 15.2
