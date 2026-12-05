@@ -16,6 +16,7 @@ import time
 import uuid
 from pathlib import Path
 
+from codex_session_probe import ProbeError
 from pocket_relay import bind_host
 
 MAX_FRAME = 4096
@@ -58,7 +59,9 @@ def exclusive_directory(directory):
 
 
 class Demo:
-    def __init__(self, clock=time.monotonic, db_path=":memory:", re_pair=False):
+    def __init__(self, clock=time.monotonic, db_path=":memory:", re_pair=False, *, read_examples=None):
+        # Injection is for the loopback test harness only; the normal CLI never sets it.
+        self.read_examples = read_examples
         self.clock = clock
         self.code = secrets.token_hex(16)
         self.expires = clock() + 600
@@ -106,7 +109,11 @@ class Demo:
             return {"error": "not_paired"}
         keys = set(payload)
         if action == "session_examples" and keys == {"action", "token"}:
-            return {"session_ids": list(SESSION_EXAMPLES)}
+            try:
+                entries = self.read_examples() if self.read_examples is not None else list(SESSION_EXAMPLES)
+            except ProbeError:
+                return {"error": "session_list_unavailable"}
+            return {"session_ids": entries}
         if action == "start" and START_KEYS <= keys <= START_KEYS | {"target", "kind"}:
             task = payload.get("id")
             target = payload.get("target", "windows")

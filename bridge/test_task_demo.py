@@ -17,6 +17,7 @@ from pathlib import Path
 from task_demo import Demo, checksum_sample, exchange
 
 BRIDGE = str(Path(__file__).with_name("task_demo.py"))
+SESSION_FIXTURE = str(Path(__file__).with_name("session_list_fixture.py"))
 DIGEST = "14a110b04c7ba713ad23312093c2a5341ade5a256ac23cd5fa2549d8de6a9de2"
 CHECKSUM = {"algorithm": "SHA-256", "sample_bytes": 94_208, "digest": DIGEST}
 
@@ -198,8 +199,8 @@ class ProtocolTest(unittest.TestCase):
 
 
 class TLSSubprocessTest(unittest.TestCase):
-    def launch(self, *args):
-        p = subprocess.Popen([sys.executable, BRIDGE, "--port", "0", *args],
+    def launch(self, *args, script=BRIDGE):
+        p = subprocess.Popen([sys.executable, script, "--port", "0", *args],
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.addCleanup(self.stop, p)
         lines = [p.stdout.readline().strip() for _ in range(3)]
@@ -275,6 +276,19 @@ class TLSSubprocessTest(unittest.TestCase):
         self.assertEqual(call(read, expected=pin)["events"],
                          [{"seq": 3, "stage": "checksum_complete", "result": CHECKSUM}])
         self.assertEqual(call(dict(read, after=3))["events"], [])
+
+    @unittest.skipUnless(shutil.which("openssl"), "OpenSSL not installed")
+    def test_paired_list_accepts_empty_and_ids_only(self):
+        _, call, _, code = self.launch(script=SESSION_FIXTURE)
+        self.assertEqual(call({"action": "session_examples"}), {"error": "not_paired"})
+        token = call({"action": "pair", "code": code})["token"]
+        request = {"action": "session_examples", "token": token}
+        self.assertEqual(call(dict(request, cursor="private")), {"error": "invalid_request"})
+        self.assertEqual(call(request), {"session_ids": []})
+        self.assertEqual(call(request), {
+            "session_ids": ["thr_a", "550e8400-e29b-41d4-a716-446655440000"]
+        })
+        self.assertEqual(call(request), {"error": "session_list_unavailable"})
 
     @unittest.skipUnless(shutil.which("openssl"), "OpenSSL not installed")
     def test_encrypted_reconnect_and_certificate_mismatch(self):
