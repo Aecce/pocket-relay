@@ -31,8 +31,7 @@ jobs:
               echo "::error::Exact iOS 15.2 is not listed by Xcodes; no runtime archive downloaded."
               exit 1
             fi
-            sudo -n true
-            xcodes runtimes install "iOS 15.2" </dev/null
+            sudo -n env "DEVELOPER_DIR=$DEVELOPER_DIR" "PATH=$PATH" "$(command -v xcodes)" runtimes install "iOS 15.2" </dev/null
             find_runtime
           fi
       - name: Boot compact iPhone on iOS 15.2
