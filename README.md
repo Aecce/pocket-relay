@@ -50,3 +50,25 @@ App 可选择 Windows 或 Linux（模拟 SSH），两者都只推进内置模拟
 - 有 Mac 时可使用 Xcode 26.6 和 XcodeGen：先运行 `xcodegen generate`，再打开 `PocketRelay.xcodeproj`。
 
 欢迎 fork 或提交 PR。请勿提交账号、令牌、私有主机地址或工作日志。
+
+## Read-only session list preview
+
+After encrypted pairing, **查看 Windows 测试会话** reads two fixed example IDs
+from the bridge. It does not expose the host's Codex history, start Codex,
+resume a session, or submit a prompt. The examples exercise the actual paired
+transport and the iOS list independently of the provider.
+
+The separate, manually invoked `bridge/codex_session_probe.py` is a local-only
+app-server adapter. It currently reads at most the first 10 session IDs for
+one explicitly chosen workspace. It is not connected to the preview above.
+
+### Verified baseline
+
+[Commit `fbde4dbc`](https://github.com/Aecce/pocket-relay/commit/fbde4dbcab0c7cb91c6c1741e05847a350d32b76)
+passed [GitHub Actions run 47290955346](https://github.com/Aecce/pocket-relay/actions/runs/47290955346):
+29 Windows tests (`python -m unittest discover -s bridge -v`), including nine
+tests against a substitute app-server, and seven UI tests on an iPhone 17 Pro
+simulator (iOS 26.4.1). The encrypted checksum uses actual SHA-256 on a fixed
+sample. The unsigned IPA declares iOS 15.0 as its minimum; this is not a
+physical iPod installation or a test against a live Codex account. The baseline
+predates the paired example-list UI in this branch.
