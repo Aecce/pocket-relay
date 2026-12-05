@@ -25,6 +25,8 @@ KINDS = ("demo", "checksum")
 START_KEYS = {"action", "token", "id"}
 HEX = re.compile(r"[0-9a-f]+")
 FIXTURE = b"Pocket Relay sample v1\n" * 4096
+# Synthetic, public test values. Never query Codex or read local history here.
+SESSION_EXAMPLES = ("fixture-session-001", "fixture-session-002")
 
 
 def checksum_sample():
@@ -103,6 +105,8 @@ class Demo:
                 or not hmac.compare_digest(hashlib.sha256(token.encode("ascii")).hexdigest(), self.token_digest)):
             return {"error": "not_paired"}
         keys = set(payload)
+        if action == "session_examples" and keys == {"action", "token"}:
+            return {"session_ids": list(SESSION_EXAMPLES)}
         if action == "start" and START_KEYS <= keys <= START_KEYS | {"target", "kind"}:
             task = payload.get("id")
             target = payload.get("target", "windows")

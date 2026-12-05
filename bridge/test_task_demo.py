@@ -48,6 +48,24 @@ class ProtocolTest(unittest.TestCase):
                                           "command": "not allowed"}), {"error": "invalid_request"})
         self.assertEqual(self.demo.handle({"action": "execute", "token": token}), {"error": "invalid_request"})
 
+    def test_session_examples_require_the_paired_token(self):
+        request = {"action": "session_examples", "token": "b" * 64}
+        self.assertEqual(self.demo.handle(request), {"error": "not_paired"})
+        token = self.pair()
+        self.assertEqual(self.demo.handle(request), {"error": "not_paired"})
+        request["token"] = token
+        self.assertEqual(self.demo.handle(request),
+                         {"session_ids": ["fixture-session-001", "fixture-session-002"]})
+        self.assertEqual(self.demo.db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0], 0)
+
+    def test_session_examples_do_not_accept_remote_parameters(self):
+        request = {"action": "session_examples", "token": self.pair()}
+        for key, value in {"target": "linux", "path": "other", "cursor": "next",
+                           "kind": "codex", "command": "any"}.items():
+            with self.subTest(key=key):
+                self.assertEqual(self.demo.handle(dict(request, **{key: value})),
+                                 {"error": "invalid_request"})
+
     def test_retransmit_does_not_restart_and_resume_does_not_repeat(self):
         token, task = self.pair(), str(uuid.uuid4())
         start = {"action": "start", "token": token, "id": task}
@@ -263,7 +281,10 @@ class TLSSubprocessTest(unittest.TestCase):
         _, call, pin, code = self.launch()
         with self.assertRaisesRegex(ValueError, "certificate mismatch"):
             call({"action": "pair", "code": code}, expected="0" * 64)
+        self.assertEqual(call({"action": "session_examples"}), {"error": "not_paired"})
         token = call({"action": "pair", "code": code})["token"]
+        self.assertEqual(call({"action": "session_examples", "token": token}),
+                         {"session_ids": ["fixture-session-001", "fixture-session-002"]})
         task = str(uuid.uuid4())
         start = {"action": "start", "token": token, "id": task}
         self.assertEqual(call(start), {"id": task})
