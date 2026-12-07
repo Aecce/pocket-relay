@@ -52,7 +52,12 @@ class RecoveryFixture(Demo):
                 self.phase = "dropped"
             # Closing the real TLS connection exercises the app's transport error path.
             raise ConnectionAbortedError("synthetic progress read interrupted")
-        elif self.phase == "dropped" and after == 0:
+        elif self.phase == "dropped" and after == 0 and reply.get("target") == "linux":
+            # Test fixture only: the first resumed read has a valid task ID and
+            # progress, but the bridge echoes the other target by mistake.
+            self.phase = "wrong_target_reported"
+            return dict(reply, target="windows")
+        elif self.phase in ("dropped", "wrong_target_reported") and after == 0:
             self.phase = "recovered"
             self.now = 8
             reply = super().handle(payload)
