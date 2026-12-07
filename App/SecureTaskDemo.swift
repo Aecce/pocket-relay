@@ -326,6 +326,7 @@ struct SecureTaskDemoView: View {
                         Text("Windows").tag("windows")
                         Text("Linux（模拟 SSH）").tag("linux")
                     }
+                    .pickerStyle(.menu)
                     .disabled(targetLocked)
                     .accessibilityIdentifier("demo.target")
                     if targetLocked {
@@ -375,19 +376,26 @@ struct SecureTaskDemoView: View {
             Text("不会取消桥接端任务或删除它的回执。重新配对前需要在 Windows 用 --re-pair 重启桥接。")
         }
         .task(id: submitted && !paused ? pollRevision : -1) {
-            guard submitted, !paused, let endpoint, let token else { return }
+            guard submitted, targetLocked, !paused, let endpoint, let token else { return }
             let id = taskID
+            let destination = executionTarget
             while !Task.isCancelled && !terminal {
                 let cursor = events.last?.seq ?? 0
                 do {
-                    let reply = try await DemoConnection(endpoint).call(.init(action: "events", token: token, id: id, after: cursor))
-                    guard !Task.isCancelled, taskID == id, !paused else { return }
+                    let reply = try await DemoConnection(endpoint).call(
+                        .init(action: "events", token: token, id: id, after: cursor, target: destination)
+                    )
+                    guard !Task.isCancelled, taskID == id, executionTarget == destination, !paused else { return }
                     if reply.error == "unknown_task" {
-                        status = "桥接没有找到任务回执，未自动重发"
+                        status = "桥接没有找到此目标的任务回执，未自动重发"
                         return
                     }
                     if reply.error == "not_paired" {
                         status = "此配对已失效，未自动重发"
+                        return
+                    }
+                    guard reply.error != "invalid_request", reply.error != nil || reply.target == destination else {
+                        status = "桥接未确认任务目标，未读取进度。请核对桥接版本"
                         return
                     }
                     let fresh = reply.events ?? []
@@ -404,7 +412,7 @@ struct SecureTaskDemoView: View {
                     events.append(contentsOf: fresh)
                     status = events.last?.label ?? "等待进度"
                 } catch {
-                    guard !Task.isCancelled, taskID == id, !paused else { return }
+                    guard !Task.isCancelled, taskID == id, executionTarget == destination, !paused else { return }
                     status = "连接中断，正在重试…"
                 }
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
