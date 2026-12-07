@@ -89,15 +89,34 @@ final class SecureTaskDemoTests: XCTestCase {
         }
     }
 
+    func testPairingDistinguishesRejectedCodeFromUnexpectedReply() throws {
+        let code = TaskDemoFixture.code
+        try XCTSkipIf(TaskDemoFixture.fingerprint.isEmpty || code.isEmpty,
+                      "Requires the disposable localhost demo fixture.")
+        let wrongCode = (code.first == "2" ? "3" : "2") + String(code.dropFirst())
+        let unexpectedReplyCode = (code.first == "0" ? "1" : "0") + String(code.dropFirst())
+        for (code, message) in [
+            (wrongCode, "配对码错误、过期或已使用"),
+            (unexpectedReplyCode, "桥接返回了意外的配对响应，请确认地址、端口和桥接版本")
+        ] {
+            let app = launch(pin: TaskDemoFixture.fingerprint, reset: true, code: code)
+            app.buttons["demo.pair"].tap()
+            waitForText(app, message)
+            XCTAssertTrue(app.buttons["demo.pair"].exists)
+            XCTAssertFalse(app.buttons["demo.start"].exists)
+            app.terminate()
+        }
+    }
+
     private func launch(pin: String, reset: Bool = false, host: String = "127.0.0.1",
-                        port: String = "48082") -> XCUIApplication {
+                        port: String = "48082", code: String = TaskDemoFixture.code) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments = ["--secure-demo-test-loopback"] + (reset ? ["--secure-demo-test-reset"] : [])
         app.launchEnvironment = [
             "POCKET_DEMO_HOST": host,
             "POCKET_DEMO_PORT": port,
             "POCKET_DEMO_FINGERPRINT": pin,
-            "POCKET_DEMO_CODE": TaskDemoFixture.code
+            "POCKET_DEMO_CODE": code
         ]
         app.launch()
         app.buttons["taskDemo.open"].tap()
