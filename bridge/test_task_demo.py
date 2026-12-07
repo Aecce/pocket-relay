@@ -291,6 +291,32 @@ class TLSSubprocessTest(unittest.TestCase):
         self.assertEqual(call(request), {"error": "session_list_unavailable"})
 
     @unittest.skipUnless(shutil.which("openssl"), "OpenSSL not installed")
+    def test_inflight_tls_drop_and_reopen_read_original_task(self):
+        with tempfile.TemporaryDirectory() as directory:
+            audit = Path(directory) / "recovery.txt"
+            _, call, _, code = self.launch("--recovery-audit", str(audit), script=SESSION_FIXTURE)
+            token = call({"action": "pair", "code": code})["token"]
+            task = str(uuid.uuid4())
+            start = {"action": "start", "token": token, "target": "windows", "id": task}
+            self.assertEqual(call(start), {"id": task, "target": "windows"})
+            read = {"action": "events", "token": token, "id": task, "after": 0}
+            self.assertEqual(call(read)["events"], [{"seq": 1, "stage": "queued"}])
+            for _ in range(2):
+                with self.assertRaises(json.JSONDecodeError):
+                    call(dict(read, after=1))
+            self.assertEqual(call(dict(read, token="0" * 64)), {"error": "not_paired"})
+            self.assertEqual(call(dict(read, id=str(uuid.uuid4()))), {"error": "unknown_task"})
+            self.assertEqual(audit.read_text().splitlines(), [f"start {task}", f"drop {task}"])
+            self.assertEqual(call(read)["events"], [
+                {"seq": 1, "stage": "queued"},
+                {"seq": 2, "stage": "working"},
+                {"seq": 3, "stage": "finished"},
+            ])
+            self.assertEqual(call(dict(read, after=3))["events"], [])
+            self.assertEqual(audit.read_text().splitlines(),
+                             [f"start {task}", f"drop {task}", f"resume {task}"])
+
+    @unittest.skipUnless(shutil.which("openssl"), "OpenSSL not installed")
     def test_encrypted_reconnect_and_certificate_mismatch(self):
         _, call, pin, code = self.launch()
         with self.assertRaisesRegex(ValueError, "certificate mismatch"):

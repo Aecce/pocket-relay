@@ -10,6 +10,50 @@ from codex_session_probe import _probe
 from task_demo import Demo, make_certificate, serve
 
 
+class RecoveryFixture(Demo):
+    """Keep one synthetic task in flight until its progress reader reconnects."""
+
+    def __init__(self, audit, read_examples):
+        self.now = 0
+        self.phase = "fresh"
+        self.task = None
+        self.audit = audit
+        super().__init__(clock=lambda: self.now, read_examples=read_examples)
+
+    def record(self, action, task):
+        # The audit is test-owned and contains only known action labels and synthetic UUIDs.
+        with self.audit.open("a", encoding="ascii") as out:
+            out.write(f"{action} {task}\n")
+
+    def handle(self, payload):
+        reply = super().handle(payload)
+        if "error" in reply or not isinstance(payload, dict):
+            return reply
+        action, task = payload.get("action"), payload.get("id")
+        if action == "start" and payload.get("kind", "demo") == "demo":
+            self.record("start", reply["id"])
+            if self.task is None:
+                self.task = task
+            return reply
+        if action != "events" or task != self.task:
+            return reply
+        after = payload["after"]
+        if self.phase == "fresh" and after == 0:
+            self.phase = "queued"
+        elif self.phase in ("queued", "dropped") and after == 1:
+            if self.phase == "queued":
+                self.record("drop", task)
+                self.phase = "dropped"
+            # Closing the real TLS connection exercises the app's transport error path.
+            raise ConnectionAbortedError("synthetic progress read interrupted")
+        elif self.phase == "dropped" and after == 0:
+            self.phase = "recovered"
+            self.now = 8
+            reply = super().handle(payload)
+            self.record("resume", task)
+        return reply
+
+
 def provider(mode):
     def receive():
         return json.loads(sys.stdin.readline())
@@ -35,6 +79,7 @@ def provider(mode):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=48082)
+    parser.add_argument("--recovery-audit", type=Path)
     parser.add_argument("--provider", choices=("empty", "rows", "out-of-scope"))
     args = parser.parse_args()
     if args.provider:
@@ -52,7 +97,8 @@ def main():
                           workspace, timeout=2)
 
         cert, key = make_certificate(folder, "openssl")
-        demo = Demo(read_examples=read_examples)
+        demo = (RecoveryFixture(args.recovery_audit, read_examples) if args.recovery_audit
+                else Demo(read_examples=read_examples))
         try:
             serve("127.0.0.1", args.port, cert, key, demo)
         finally:
