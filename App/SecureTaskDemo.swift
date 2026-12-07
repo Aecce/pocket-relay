@@ -92,7 +92,26 @@ private struct DemoReply: Decodable {
     var kind: String?
 }
 
-private enum DemoNetworkError: Error { case connection, response, timedOut }
+private enum DemoNetworkError: Error { case connection, response, timedOut, fingerprintMismatch }
+
+// TLS verification runs off the main actor. Carry only the observed mismatch,
+// not any certificate details, across to the connection's completion paths.
+private final class DemoPinObservation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var rejected = false
+
+    func recordMismatch() {
+        lock.lock()
+        rejected = true
+        lock.unlock()
+    }
+
+    var didReject: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return rejected
+    }
+}
 
 @MainActor
 private final class DemoConnection {
@@ -101,17 +120,22 @@ private final class DemoConnection {
     private var timer: Task<Void, Never>?
     private var received = Data()
     private var sent = false
+    private let pinObservation: DemoPinObservation
 
     init(_ endpoint: DemoEndpoint) {
         let tls = NWProtocolTLS.Options()
         let pin = endpoint.fingerprint
+        let observation = DemoPinObservation()
+        pinObservation = observation
         sec_protocol_options_set_min_tls_protocol_version(tls.securityProtocolOptions, .TLSv12)
         sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { _, trust, complete in
             let trustRef = sec_trust_copy_ref(trust).takeRetainedValue()
             guard let leaf = SecTrustGetCertificateAtIndex(trustRef, 0) else { complete(false); return }
             let certificate = SecCertificateCopyData(leaf) as Data
             let hash = SHA256.hash(data: certificate).map { String(format: "%02x", $0) }.joined()
-            complete(hash == pin)
+            let matches = hash == pin
+            if !matches { observation.recordMismatch() }
+            complete(matches)
         }, DispatchQueue(label: "PocketRelay.DemoTLSVerify"))
         connection = NWConnection(host: .ipv4(endpoint.address), port: endpoint.port,
                                   using: NWParameters(tls: tls, tcp: NWProtocolTCP.Options()))
@@ -126,7 +150,7 @@ private final class DemoConnection {
             timer = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 6_000_000_000)
                 guard !Task.isCancelled else { return }
-                self?.finish(.failure(DemoNetworkError.timedOut))
+                self?.finishConnectionFailure(defaultError: .timedOut)
             }
             connection.stateUpdateHandler = { [weak self] state in
                 Task { @MainActor in self?.onState(state, request: request) }
@@ -146,10 +170,15 @@ private final class DemoConnection {
                 }
             })
         case .failed, .cancelled:
-            if !sent { finish(.failure(DemoNetworkError.connection)) }
+            if !sent { finishConnectionFailure(defaultError: .connection) }
             // When already sent, let the pending receive handle data then EOF.
         default: break
         }
+    }
+
+    private func finishConnectionFailure(defaultError: DemoNetworkError) {
+        let error: DemoNetworkError = !sent && pinObservation.didReject ? .fingerprintMismatch : defaultError
+        finish(.failure(error))
     }
 
     private func receive() {
@@ -577,6 +606,8 @@ struct SecureTaskDemoView: View {
                 token = secret
                 pairingCode = ""
                 status = "已配对"
+            } catch DemoNetworkError.fingerprintMismatch {
+                status = "证书指纹不匹配，连接已拒绝。请在 Windows 上核对桥接显示的指纹"
             } catch {
                 status = "无法建立加密连接，请核对 Win 地址和指纹"
             }
