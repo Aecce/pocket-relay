@@ -34,6 +34,9 @@ final class SecureTaskDemoTests: XCTestCase {
         app.buttons["demo.sessions.open"].tap()
         XCTAssertTrue(app.staticTexts["demo.sessions.error"].waitForExistence(timeout: 20))
         XCTAssertFalse(app.staticTexts["demo.sessions.empty"].exists)
+        app.buttons["demo.sessions.close"].tap()
+        selectTarget(app, "Linux（模拟 SSH）")
+        XCTAssertFalse(app.buttons["demo.checksum"].exists)
         app.buttons["demo.start"].tap()
         let pause = app.buttons["demo.pause"]
         XCTAssertTrue(pause.waitForExistence(timeout: 12))
@@ -59,6 +62,8 @@ final class SecureTaskDemoTests: XCTestCase {
             XCTAssertEqual(reopened.staticTexts.matching(identifier: "demo.event.\(seq)").count, 1)
         }
         reopened.buttons["demo.advance"].tap()
+        XCTAssertFalse(reopened.buttons["demo.checksum"].exists, "Restoring the task must retain its Linux target")
+        selectTarget(reopened, "Windows")
         reopened.buttons["demo.checksum"].tap()
         waitForText(reopened, "样本校验已完成", timeout: 15)
         let result = reopened.staticTexts["demo.checksum.result"]
@@ -108,6 +113,15 @@ final class SecureTaskDemoTests: XCTestCase {
             XCTAssertFalse(app.buttons["demo.start"].exists)
             app.terminate()
         }
+    }
+
+    private func selectTarget(_ app: XCUIApplication, _ label: String) {
+        let picker = app.buttons["demo.target"]
+        XCTAssertTrue(picker.waitForExistence(timeout: 12))
+        picker.tap()
+        let option = app.buttons[label]
+        XCTAssertTrue(option.waitForExistence(timeout: 8))
+        option.tap()
     }
 
     private func launch(pin: String, reset: Bool = false, host: String = "127.0.0.1",
