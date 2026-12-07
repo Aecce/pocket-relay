@@ -2,7 +2,14 @@
 
 面向 iOS 15 的非官方原生 Codex 遥控器原型。不隶属于 OpenAI。
 
-目前版本只验证一件事：iOS App 能否在同一个可信 Wi-Fi 下收到 Windows 程序对一条随机测试消息的回执。另有离线模拟。**不登录 ChatGPT、不启动 Codex、不传输代码或凭据，也不走公网中继。** 这个明文 TCP 探针没有认证或加密，不可用来传真实任务。
+当前分支是**局域网直连原型**：支持 Windows 连通性探测、加密配对、固定模拟任务的断线恢复，以及只读会话样例。它不会登录 ChatGPT、控制真实 Codex、传输代码或用户文件，也不支持外网接入。iPod 真机与 Windows 同 Wi-Fi 仍待验证。
+
+| 想验证什么 | App 入口 | Windows 默认端口 |
+| --- | --- | --- |
+| 两台设备能否在同一 Wi-Fi 互通 | Wi-Fi 直连 | 48081，明文探测，不输入凭据 |
+| 配对、模拟任务、断线后补进度 | 加密任务演示 | 48082，先核对指纹再配对 |
+
+首次试机建议先跑 48081，把网络权限或防火墙问题和配对问题分开。直连探测通过后可停掉它，再单独启动 48082；加密演示不依赖 48081。
 
 ## 试一下 Wi-Fi 直连
 
@@ -42,11 +49,20 @@ App 可选择 Windows 或 Linux（模拟 SSH），两者都只推进内置模拟
 
 0.7.0 在「Windows」目标下增加「计算内置样本 SHA-256」。桥接端实际计算内置的 94,208 字节固定内存样本并回传校验值；不会读设备上的文件。任务编号同时绑定目标和任务类型。使用状态目录时，已提交的校验结果可在客户端或桥接重启后查回；未落盘的结果会标为中断，不会自动重算。Linux 目标仍只模拟。
 
+### 同 Wi-Fi 真机验收（待实测）
+
+1. 在同一可信 Wi-Fi 完成配对。若直连探测成功但配对失败，确认 App 用的是 **48082**、两端来自同一提交，并从 Windows 桥接窗口核对指纹与本轮配对码。
+2. 在「加密任务演示」选择 Windows，开始一个内置模拟任务，记下任务编号。返回首页后重新打开演示，确认仍显示原编号和原任务进度。是否只提交一次由下文的 CI 审计验证。
+3. 选择「准备下一条」，运行「计算内置样本 SHA-256」。应显示「样本校验已完成」，校验值应为 `14a110b04c7ba713ad23312093c2a5341ade5a256ac23cd5fa2549d8de6a9de2`。
+4. 如果任务结束太快，第二步只能算“查回已完成任务”，不能算“运行中断线恢复”。CI 另用可控测试桥接在任务运行中断开连接，验证真正的补进度路径。
+
+失败时只记录报错原文、环节和版本。不要附带配对码、设备令牌、私钥或真实内网地址。
+
 ## 构建与测试
 
 - GitHub Actions 的 `iOS prototype` 工作流生成 `PocketRelay-unsigned.ipa` 和模拟器测试结果。IPA 未签名，不保证设备可直接安装；目前未在 iOS 15.2 的 iPod 真机上验证。
 - Windows 桥接测试：`py -3 -m unittest discover -s bridge -v`。Linux/macOS 可将 `py -3` 改为 `python3`。
-- 云 Mac 上的 UI 测试覆盖离线模拟、缺失地址和一次到测试桥接程序的真实本机网络往返；该测试不是 iPod 到 Win 的局域网实测。
+- [已验证的代码基线 `3293d27`](https://github.com/Aecce/pocket-relay/actions/runs/47806425121)：Windows 桥接 34/34、iPhone 17 Pro 模拟器（iOS 26.4.1）9/9。日志记录一次提交、一次强制断线、一次以原编号恢复模拟 Linux 任务；恢复后保留原目标且不重复显示进度。也验证了 Windows 样本校验。模拟器走回环网络，不等于真机 Wi-Fi、实际 SSH 或 Codex 验证。
 - 有 Mac 时可使用 Xcode 26.6 和 XcodeGen：先运行 `xcodegen generate`，再打开 `PocketRelay.xcodeproj`。
 
 欢迎 fork 或提交 PR。请勿提交账号、令牌、私有主机地址或工作日志。
@@ -66,14 +82,3 @@ A row outside the selected workspace fails closed instead of being shown.
 The separate, manually invoked `bridge/codex_session_probe.py` is a local-only
 app-server adapter. It currently reads at most the first 10 session IDs for
 one explicitly chosen workspace. The normal bridge never runs this adapter or launches Codex.
-
-### Verified baseline
-
-[Commit `fbde4dbc`](https://github.com/Aecce/pocket-relay/commit/fbde4dbcab0c7cb91c6c1741e05847a350d32b76)
-passed [GitHub Actions run 47290955346](https://github.com/Aecce/pocket-relay/actions/runs/47290955346):
-29 Windows tests (`python -m unittest discover -s bridge -v`), including nine
-tests against a substitute app-server, and seven UI tests on an iPhone 17 Pro
-simulator (iOS 26.4.1). The encrypted checksum uses actual SHA-256 on a fixed
-sample. The unsigned IPA declares iOS 15.0 as its minimum; this is not a
-physical iPod installation or a test against a live Codex account. The baseline
-predates the paired example-list UI in this branch.
