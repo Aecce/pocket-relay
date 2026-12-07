@@ -26,6 +26,12 @@ class RecoveryFixture(Demo):
             out.write(f"{action} {task}\n")
 
     def handle(self, payload):
+        # Simulate an incompatible pair reply without consuming the real fixture code.
+        # This selector is only on the disposable loopback test bridge.
+        if self.code and isinstance(payload, dict) and payload.get("action") == "pair":
+            unexpected_code = ("1" if self.code[0] == "0" else "0") + self.code[1:]
+            if payload.get("code") == unexpected_code:
+                return {}
         reply = super().handle(payload)
         if "error" in reply or not isinstance(payload, dict):
             return reply
