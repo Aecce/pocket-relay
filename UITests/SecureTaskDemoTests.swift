@@ -10,9 +10,11 @@ final class SecureTaskDemoTests: XCTestCase {
         // stall on the first accessibility snapshot even after TLS has rejected the pin.
         let rejection = rejected.staticTexts
             .matching(identifier: "demo.status")
-            .matching(NSPredicate(format: "label == %@", "无法建立加密连接，请核对 Win 地址和指纹"))
+            .matching(NSPredicate(format: "label == %@", "证书指纹不匹配，连接已拒绝。请在 Windows 上核对桥接显示的指纹"))
             .firstMatch
         XCTAssertTrue(rejection.waitForExistence(timeout: 45), "Wrong certificate pin did not show rejection")
+        XCTAssertTrue(rejected.buttons["demo.pair"].exists)
+        XCTAssertFalse(rejected.buttons["demo.start"].exists)
         rejected.terminate()
 
         let app = launch(pin: TaskDemoFixture.fingerprint)
