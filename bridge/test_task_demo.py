@@ -115,6 +115,9 @@ class ProtocolTest(unittest.TestCase):
             self.assertEqual(self.demo.handle({"action": "start", "token": token,
                                                "id": task, "target": target}),
                              {"id": task, "target": target})
+        def stored_progress():
+            return dict(self.demo.db.execute("SELECT id, progress FROM tasks"))
+        before = stored_progress()
         self.now += 8
         for target, other in (("windows", "linux"), ("linux", "windows")):
             with self.subTest(target=target):
@@ -123,7 +126,7 @@ class ProtocolTest(unittest.TestCase):
                 self.assertEqual(self.demo.handle(dict(request, target=None)), {"error": "invalid_target"})
                 self.assertEqual(self.demo.handle(dict(request, target=[])), {"error": "invalid_target"})
                 self.assertEqual(self.demo.handle(dict(request, path="not allowed")), {"error": "invalid_request"})
-        self.assertEqual(self.demo.db.execute("SELECT MAX(progress) FROM tasks").fetchone()[0], 0)
+        self.assertEqual(stored_progress(), before)
         for target, task in ids.items():
             request = {"action": "events", "token": token, "id": task, "after": 0}
             reply = self.demo.handle(request)
