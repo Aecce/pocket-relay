@@ -5,21 +5,37 @@ import Security
 import SwiftUI
 import UIKit
 
+private enum DemoPairingInputError: Error {
+    case address, port, fingerprint
+
+    var message: String {
+        switch self {
+        case .address: return "请输入 Windows 的局域网 IPv4 地址（例如 192.168.1.20）"
+        case .port: return "请输入 1 到 65535 之间的端口（默认 48082）"
+        case .fingerprint: return "请复制 Windows 桥接显示的 64 位 SHA-256 证书指纹"
+        }
+    }
+}
+
 private struct DemoEndpoint {
     let address: IPv4Address
     let port: NWEndpoint.Port
     let fingerprint: String
 
-    init?(host: String, port: String, fingerprint: String, allowLoopback: Bool) {
-        guard let address = IPv4Address(host.trimmingCharacters(in: .whitespacesAndNewlines)),
-              let portNumber = UInt16(port), portNumber > 0,
-              let portValue = NWEndpoint.Port(rawValue: portNumber) else { return nil }
+    init(host: String, port: String, fingerprint: String, allowLoopback: Bool) throws {
+        guard let address = IPv4Address(host.trimmingCharacters(in: .whitespacesAndNewlines))
+        else { throw DemoPairingInputError.address }
         let bytes = Array(address.rawValue)
         let isPrivate = bytes[0] == 10 || (bytes[0] == 172 && (16...31).contains(bytes[1]))
             || (bytes[0] == 192 && bytes[1] == 168)
-        guard isPrivate || (allowLoopback && bytes == [127, 0, 0, 1]) else { return nil }
+        guard isPrivate || (allowLoopback && bytes == [127, 0, 0, 1])
+        else { throw DemoPairingInputError.address }
+        guard let portNumber = UInt16(port), portNumber > 0,
+              let portValue = NWEndpoint.Port(rawValue: portNumber)
+        else { throw DemoPairingInputError.port }
         let pin = fingerprint.lowercased().filter { !$0.isWhitespace && $0 != ":" }
-        guard pin.count == 64, pin.allSatisfy({ "0123456789abcdef".contains($0) }) else { return nil }
+        guard pin.count == 64, pin.allSatisfy({ "0123456789abcdef".contains($0) })
+        else { throw DemoPairingInputError.fingerprint }
         self.address = address
         self.port = portValue
         self.fingerprint = pin
@@ -371,7 +387,8 @@ struct SecureTaskDemoView: View {
             #if DEBUG && targetEnvironment(simulator)
             if demoLoopback {
                 let fixture = ProcessInfo.processInfo.environment
-                host = "127.0.0.1"
+                host = fixture["POCKET_DEMO_HOST"] ?? "127.0.0.1"
+                port = fixture["POCKET_DEMO_PORT"] ?? "48082"
                 fingerprint = fixture["POCKET_DEMO_FINGERPRINT"] ?? ""
                 pairingCode = fixture["POCKET_DEMO_CODE"] ?? ""
                 if ProcessInfo.processInfo.arguments.contains("--secure-demo-test-reset") {
@@ -394,8 +411,8 @@ struct SecureTaskDemoView: View {
                 status = "尚未配对"
                 return
             }
-            guard let savedEndpoint = DemoEndpoint(host: saved.host, port: saved.port,
-                                                  fingerprint: saved.fingerprint, allowLoopback: demoLoopback),
+            guard let savedEndpoint = try? DemoEndpoint(host: saved.host, port: saved.port,
+                                                       fingerprint: saved.fingerprint, allowLoopback: demoLoopback),
                   saved.token.count == 64, saved.token.allSatisfy({ "0123456789abcdef".contains($0) }),
                   ["windows", "linux"].contains(saved.target),
                   ["demo", "checksum"].contains(saved.kind ?? "demo"),
@@ -520,9 +537,15 @@ struct SecureTaskDemoView: View {
     }
 
     private func pair() {
-        guard let target = DemoEndpoint(host: host, port: port, fingerprint: fingerprint,
-                                        allowLoopback: demoLoopback) else {
-            status = "请输入有效的局域网地址、端口和证书指纹"
+        let target: DemoEndpoint
+        do {
+            target = try DemoEndpoint(host: host, port: port, fingerprint: fingerprint,
+                                      allowLoopback: demoLoopback)
+        } catch let inputError as DemoPairingInputError {
+            status = inputError.message
+            return
+        } catch {
+            status = "配对设置无效，未建立连接"
             return
         }
         let code = pairingCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
