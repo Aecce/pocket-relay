@@ -48,7 +48,7 @@ jobs:
           python3 -u bridge/pocket_relay.py > dist/probe.log 2>&1 &
           bridge_pid=$!
           demo_pid=""
-          trap 'kill "$bridge_pid" 2>/dev/null || true; if [ -n "$demo_pid" ]; then kill "$demo_pid" 2>/dev/null || true; fi' EXIT
+          trap 'kill "$bridge_pid" 2>/dev/null || true; if [ -n "$demo_pid" ]; then kill "$demo_pid" 2>/dev/null || true; fi; if [ -n "${recovery_audit:-}" ]; then rm -f "$recovery_audit"; fi' EXIT
           for i in {1..30}; do
             grep -q '^READY 127.0.0.1:48081$' dist/probe.log && break
             sleep 0.2
@@ -59,7 +59,8 @@ jobs:
           xcrun simctl list devices booted
           umask 077
           demo_log="$(mktemp)"
-          python3 -u bridge/session_list_fixture.py > "$demo_log" 2>&1 &
+          recovery_audit="$(mktemp)"
+          python3 -u bridge/session_list_fixture.py --recovery-audit "$recovery_audit" > "$demo_log" 2>&1 &
           demo_pid=$!
           for i in {1..40}; do
             grep -q '^PAIR [0-9a-f]\{32\}$' "$demo_log" && break
@@ -80,6 +81,16 @@ jobs:
           )
           PYTEST
           xcodebuild -project PocketRelay.xcodeproj -scheme PocketRelay -destination "id=$id" -parallel-testing-enabled NO -resultBundlePath dist/UITests.xcresult test
+          python3 - "$recovery_audit" <<'PYAUDIT'
+          import pathlib, sys, uuid
+          events = [line.split() for line in pathlib.Path(sys.argv[1]).read_text().splitlines()]
+          if not events or any(len(event) != 2 for event in events):
+              raise SystemExit("Invalid recovery audit")
+          task = events[0][1]
+          if str(uuid.UUID(task)) != task or events != [[action, task] for action in ("start", "drop", "resume")]:
+              raise SystemExit("Recovery did not use exactly one start for the original task")
+          print("Verified recovery: one start, one drop, one resume, same task ID")
+          PYAUDIT
       - uses: actions/upload-artifact@v4
         if: always()
         with:
