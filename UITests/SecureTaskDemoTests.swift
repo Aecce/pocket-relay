@@ -72,10 +72,30 @@ final class SecureTaskDemoTests: XCTestCase {
         XCTAssertFalse(copy.exists)
     }
 
-    private func launch(pin: String, reset: Bool = false) -> XCUIApplication {
+    func testPairingExplainsWhichInputNeedsCorrection() {
+        let pin = String(repeating: "a", count: 64)
+        let cases = [
+            ("192.0.2.10", "48082", pin, "请输入 Windows 的局域网 IPv4 地址（例如 192.168.1.20）"),
+            ("127.0.0.1", "0", pin, "请输入 1 到 65535 之间的端口（默认 48082）"),
+            ("127.0.0.1", "48082", "bad", "请复制 Windows 桥接显示的 64 位 SHA-256 证书指纹")
+        ]
+        for (host, port, fingerprint, message) in cases {
+            let app = launch(pin: fingerprint, reset: true, host: host, port: port)
+            app.buttons["demo.pair"].tap()
+            waitForText(app, message)
+            XCTAssertTrue(app.buttons["demo.pair"].exists)
+            XCTAssertFalse(app.buttons["demo.start"].exists)
+            app.terminate()
+        }
+    }
+
+    private func launch(pin: String, reset: Bool = false, host: String = "127.0.0.1",
+                        port: String = "48082") -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments = ["--secure-demo-test-loopback"] + (reset ? ["--secure-demo-test-reset"] : [])
         app.launchEnvironment = [
+            "POCKET_DEMO_HOST": host,
+            "POCKET_DEMO_PORT": port,
             "POCKET_DEMO_FINGERPRINT": pin,
             "POCKET_DEMO_CODE": TaskDemoFixture.code
         ]
