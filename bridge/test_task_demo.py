@@ -107,6 +107,31 @@ class ProtocolTest(unittest.TestCase):
         events = self.demo.handle({"action": "events", "token": token, "id": task, "after": 0})
         self.assertEqual([e["stage"] for e in events["events"]], ["queued", "working", "finished"])
 
+    def test_scoped_events_keep_windows_and_linux_receipts_separate(self):
+        token = self.pair()
+        ids = {}
+        for target in ("windows", "linux"):
+            ids[target] = task = str(uuid.uuid4())
+            self.assertEqual(self.demo.handle({"action": "start", "token": token,
+                                               "id": task, "target": target}),
+                             {"id": task, "target": target})
+        self.now += 8
+        for target, other in (("windows", "linux"), ("linux", "windows")):
+            with self.subTest(target=target):
+                request = {"action": "events", "token": token, "id": ids[target], "after": 0}
+                self.assertEqual(self.demo.handle(dict(request, target=other)), {"error": "unknown_task"})
+                self.assertEqual(self.demo.handle(dict(request, target=None)), {"error": "invalid_target"})
+                self.assertEqual(self.demo.handle(dict(request, target=[])), {"error": "invalid_target"})
+                self.assertEqual(self.demo.handle(dict(request, path="not allowed")), {"error": "invalid_request"})
+        self.assertEqual(self.demo.db.execute("SELECT MAX(progress) FROM tasks").fetchone()[0], 0)
+        for target, task in ids.items():
+            request = {"action": "events", "token": token, "id": task, "after": 0}
+            reply = self.demo.handle(request)
+            self.assertEqual(set(reply), {"id", "events"})
+            self.assertEqual([event["stage"] for event in reply["events"]],
+                             ["queued", "working", "finished"])
+            self.assertEqual(self.demo.handle(dict(request, target=target)), dict(reply, target=target))
+
     def test_durable_receipts_keep_finished_and_interrupt_unfinished(self):
         with tempfile.TemporaryDirectory() as directory:
             db = Path(directory) / "receipts.sqlite3"
@@ -250,7 +275,9 @@ class TLSSubprocessTest(unittest.TestCase):
         self.assertEqual(code, "retained")
         self.assertEqual(call(start), {"id": task, "target": "linux"})
         self.assertEqual(call(dict(start, target="windows")), {"error": "target_conflict"})
-        self.assertEqual(call(read, expected=pin)["events"], [{"seq": 2, "stage": "interrupted"}])
+        self.assertEqual(call(dict(read, target="windows")), {"error": "unknown_task"})
+        self.assertEqual(call(dict(read, target="linux"), expected=pin),
+                         {"id": task, "target": "linux", "events": [{"seq": 2, "stage": "interrupted"}]})
         self.assertEqual(call(dict(read, after=2))["events"], [])
 
         self.stop(p)

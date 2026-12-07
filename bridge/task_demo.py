@@ -24,6 +24,7 @@ STEPS = ((0, "queued"), (3, "working"), (8, "finished"))
 TARGETS = ("windows", "linux")
 KINDS = ("demo", "checksum")
 START_KEYS = {"action", "token", "id"}
+EVENT_KEYS = {"action", "token", "id", "after"}
 HEX = re.compile(r"[0-9a-f]+")
 FIXTURE = b"Pocket Relay sample v1\n" * 4096
 # Synthetic, public test values. Never query Codex or read local history here.
@@ -148,14 +149,18 @@ class Demo:
             if "kind" in payload:
                 reply["kind"] = kind
             return reply
-        if action == "events" and keys == {"action", "token", "id", "after"}:
+        if action == "events" and EVENT_KEYS <= keys <= EVENT_KEYS | {"target"}:
             task = payload.get("id")
             after = payload.get("after")
-            row = (self.db.execute("SELECT boot, started, progress, kind, result FROM tasks WHERE id = ?", (task,)).fetchone()
-                   if isinstance(task, str) else None)
-            if row is None:
+            requested_target = payload.get("target")
+            if "target" in payload and requested_target not in TARGETS:
+                return {"error": "invalid_target"}
+            row = (self.db.execute(
+                "SELECT target, boot, started, progress, kind, result FROM tasks WHERE id = ?", (task,)
+            ).fetchone() if isinstance(task, str) else None)
+            if row is None or (requested_target is not None and requested_target != row[0]):
                 return {"error": "unknown_task"}
-            boot, started, progress, kind, result = row
+            _, boot, started, progress, kind, result = row
             if type(after) is not int or not 0 <= after <= len(STEPS):
                 return {"error": "invalid_cursor"}
             if kind == "checksum":
@@ -164,7 +169,8 @@ class Demo:
                     stages.append("checksum_complete" if result else "checksum_failed")
                 elif boot != self.boot:
                     stages.append("interrupted")
-                return self.event_reply(task, after, stages, json.loads(result) if result else None)
+                return self.event_reply(task, after, stages, json.loads(result) if result else None,
+                                        target=requested_target)
             if boot == self.boot:
                 elapsed = self.clock() - started
                 latest = max(progress, sum(delay <= elapsed for delay, _ in STEPS))
@@ -176,7 +182,7 @@ class Demo:
                 stages = [stage for _, stage in STEPS[:progress]]
                 if progress < len(STEPS):
                     stages.append("interrupted")
-            return self.event_reply(task, after, stages)
+            return self.event_reply(task, after, stages, target=requested_target)
         return {"error": "invalid_request"}
 
     def run_checksum(self, task):
@@ -190,11 +196,14 @@ class Demo:
             self.db.execute("UPDATE tasks SET progress = 3, result = ? WHERE id = ?", (result, task))
 
     @staticmethod
-    def event_reply(task, after, stages, result=None):
+    def event_reply(task, after, stages, result=None, *, target=None):
         events = [{"seq": seq, "stage": stage} for seq, stage in enumerate(stages, 1) if seq > after]
         if result is not None and events and events[-1]["stage"] == "checksum_complete":
             events[-1]["result"] = result
-        return {"id": task, "events": events}
+        reply = {"id": task, "events": events}
+        if target is not None:
+            reply["target"] = target
+        return reply
 
 
 def exchange(conn, demo):
