@@ -34,7 +34,6 @@ final class SecureTaskDemoTests: XCTestCase {
         app.buttons["demo.sessions.open"].tap()
         XCTAssertTrue(app.staticTexts["demo.sessions.error"].waitForExistence(timeout: 20))
         XCTAssertFalse(app.staticTexts["demo.sessions.empty"].exists)
-        app.buttons["demo.sessions.close"].tap()
         selectTarget(app, "Linux（模拟 SSH）")
         XCTAssertFalse(app.buttons["demo.checksum"].exists)
         app.buttons["demo.start"].tap()
