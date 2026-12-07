@@ -38,7 +38,10 @@ final class SecureTaskDemoTests: XCTestCase {
         pause.tap()
         XCTAssertEqual(pause.label, "恢复并补看进度")
         pause.tap()
-        waitForText(app, "模拟任务已完成", timeout: 18)
+        XCTAssertTrue(app.staticTexts["demo.event.1"].waitForExistence(timeout: 15))
+        waitForText(app, "连接中断，正在重试…", timeout: 20)
+        XCTAssertFalse(app.staticTexts["demo.event.2"].exists)
+        XCTAssertFalse(app.staticTexts["demo.event.3"].exists)
         let taskLabel = app.staticTexts["demo.task.id"]
         XCTAssertTrue(taskLabel.exists)
         let originalTask = taskLabel.label
