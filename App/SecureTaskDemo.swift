@@ -558,8 +558,13 @@ struct SecureTaskDemoView: View {
             defer { busy = false }
             do {
                 let reply = try await DemoConnection(target).call(.init(action: "pair", code: code))
-                guard let secret = reply.token, secret.count == 64, reply.error == nil else {
+                if reply.error == "pair_rejected", reply.token == nil {
                     status = "配对码错误、过期或已使用"
+                    return
+                }
+                guard reply.error == nil, let secret = reply.token, secret.count == 64,
+                      secret.allSatisfy({ "0123456789abcdef".contains($0) }) else {
+                    status = "桥接返回了意外的配对响应，请确认地址、端口和桥接版本"
                     return
                 }
                 do { try save(token: secret, id: nil, destination: executionTarget) }
