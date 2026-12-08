@@ -117,6 +117,18 @@ final class SecureTaskDemoTests: XCTestCase {
         XCTAssertEqual(afterCancel.staticTexts["demo.task.id"].label, cancelledTask)
         XCTAssertEqual(afterCancel.staticTexts.matching(identifier: "demo.event.2").count, 1)
         XCTAssertFalse(afterCancel.buttons["demo.cancel"].exists)
+
+        afterCancel.buttons["demo.advance"].tap()
+        afterCancel.buttons["demo.start"].tap()
+        waitForText(afterCancel, "桥接回执已满，未启动新任务；已有回执仍可读取")
+        XCTAssertFalse(afterCancel.staticTexts["demo.task.id"].exists)
+        XCTAssertFalse(afterCancel.buttons["demo.pause"].exists)
+        afterCancel.terminate()
+
+        let afterRejection = launch(pin: TaskDemoFixture.fingerprint)
+        waitForText(afterRejection, "已配对")
+        XCTAssertFalse(afterRejection.staticTexts["demo.task.id"].exists)
+        XCTAssertFalse(afterRejection.buttons["demo.receipt.retry"].exists)
     }
 
     func testPairingExplainsWhichInputNeedsCorrection() {
