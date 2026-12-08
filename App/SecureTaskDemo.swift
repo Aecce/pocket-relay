@@ -73,6 +73,7 @@ private struct DemoEvent: Decodable, Identifiable {
         case "queued": return "任务已接收"
         case "working": return "模拟任务运行中"
         case "finished": return "模拟任务已完成"
+        case "cancelled": return "模拟任务已取消"
         case "checksumming": return "桥接端正在计算 SHA-256"
         case "checksum_complete": return "样本校验已完成"
         case "checksum_failed": return "样本校验失败，未自动重跑"
@@ -288,12 +289,20 @@ struct SecureTaskDemoView: View {
     @State private var restored = false
     @State private var storageAvailable = false
     @State private var confirmForget = false
+    @State private var confirmCancel = false
+    @State private var cancellationNotice: String?
     @State private var status = "尚未配对"
     @State private var copiedChecksum = false
     @State private var sessionExamples: [String]?
     @State private var sessionError = false
 
-    private var terminal: Bool { ["finished", "interrupted", "checksum_complete", "checksum_failed"].contains(events.last?.stage ?? "") }
+    private var terminal: Bool {
+        ["finished", "cancelled", "interrupted", "checksum_complete", "checksum_failed"].contains(events.last?.stage ?? "")
+    }
+
+    private var canCancel: Bool {
+        submitted && targetLocked && taskKind == "demo" && !events.isEmpty && !terminal
+    }
 
     private var demoLoopback: Bool {
         #if DEBUG && targetEnvironment(simulator)
@@ -311,6 +320,10 @@ struct SecureTaskDemoView: View {
                 Text("仅支持内置模拟任务、样本校验和测试会话列表。不会运行用户命令、连接 SSH 或启动 Codex。")
                     .foregroundColor(.secondary)
                 Text(status).accessibilityIdentifier("demo.status")
+                if let cancellationNotice {
+                    Text(cancellationNotice).foregroundColor(.secondary)
+                        .accessibilityIdentifier("demo.cancel.notice")
+                }
                 if !storageAvailable {
                     Button("重新读取本地记录", action: restore)
                         .accessibilityIdentifier("demo.restore")
@@ -346,6 +359,10 @@ struct SecureTaskDemoView: View {
                         Button(paused ? "恢复并补看进度" : "暂停接收进度") { paused.toggle() }
                             .accessibilityIdentifier("demo.pause")
                     }
+                    if canCancel {
+                        Button("取消模拟任务", role: .destructive) { confirmCancel = true }
+                            .accessibilityIdentifier("demo.cancel")
+                    }
                     ForEach(events) { event in Text(event.label).accessibilityIdentifier("demo.event.\(event.seq)") }
                     if terminal {
                         if let result = events.last?.result {
@@ -375,6 +392,12 @@ struct SecureTaskDemoView: View {
         } message: {
             Text("不会取消桥接端任务或删除它的回执。重新配对前需要在 Windows 用 --re-pair 重启桥接。")
         }
+        .alert("取消这个模拟任务？", isPresented: $confirmCancel) {
+            Button("返回", role: .cancel) {}
+            Button("确认取消", role: .destructive, action: cancelDemo)
+        } message: {
+            Text("只会停止当前编号的内置模拟任务，不影响其他任务或样本校验。")
+        }
         .task(id: submitted && !paused ? pollRevision : -1) {
             guard submitted, targetLocked, !paused, let endpoint, let token else { return }
             let id = taskID
@@ -402,6 +425,7 @@ struct SecureTaskDemoView: View {
                     guard reply.error == nil, reply.id == id,
                           fresh.enumerated().allSatisfy({ offset, event in
                               event.seq == cursor + offset + 1 &&
+                                  (event.stage != "cancelled" || taskKind == "demo") &&
                                   (event.stage == "checksum_complete"
                                       ? taskKind == "checksum" && event.result?.valid == true
                                       : event.result == nil)
@@ -411,6 +435,7 @@ struct SecureTaskDemoView: View {
                     }
                     events.append(contentsOf: fresh)
                     status = events.last?.label ?? "等待进度"
+                    if terminal { cancellationNotice = nil }
                 } catch {
                     guard !Task.isCancelled, taskID == id, executionTarget == destination, !paused else { return }
                     status = "连接中断，正在重试…"
@@ -488,6 +513,7 @@ struct SecureTaskDemoView: View {
 
     private func clearTask() {
         copiedChecksum = false
+        cancellationNotice = nil
         taskID = UUID().uuidString.lowercased()
         submitted = false
         targetLocked = false
@@ -619,6 +645,33 @@ struct SecureTaskDemoView: View {
             } catch {
                 status = "无法建立加密连接，请核对 Win 地址和指纹"
             }
+        }
+    }
+
+    private func cancelDemo() {
+        guard !busy, canCancel, let endpoint, let token else { return }
+        let id = taskID
+        let destination = executionTarget
+        busy = true
+        paused = true
+        cancellationNotice = "正在请求取消…"
+        Task {
+            defer { busy = false }
+            let reply = try? await DemoConnection(endpoint).call(
+                .init(action: "cancel", token: token, id: id, target: destination)
+            )
+            guard taskID == id, executionTarget == destination else { return }
+            if reply?.error == "invalid_request" {
+                cancellationNotice = "桥接未接受取消请求，请核对桥接版本"
+            } else if reply?.error == nil, reply?.id == id, reply?.target == destination {
+                cancellationNotice = "桥接已回复，正在读取最终状态…"
+            } else {
+                cancellationNotice = "取消未确认，正在读取原任务状态…"
+            }
+            // Even if the reply was lost, read the original receipt. Never retry
+            // the mutation automatically, or show success based on the reply alone.
+            pollRevision += 1
+            paused = false
         }
     }
 
