@@ -83,6 +83,18 @@ private struct DemoEvent: Decodable, Identifiable {
     }
 }
 
+private struct DemoReceipt: Decodable, Identifiable {
+    let id: String
+    let kind: String
+
+    var name: String { kind == "checksum" ? "样本校验" : "模拟任务" }
+
+    func isValid(for target: String) -> Bool {
+        UUID(uuidString: id)?.uuidString.lowercased() == id &&
+            (kind == "demo" || (kind == "checksum" && target == "windows"))
+    }
+}
+
 private struct DemoReply: Decodable {
     var error: String?
     var token: String?
@@ -90,6 +102,7 @@ private struct DemoReply: Decodable {
     var events: [DemoEvent]?
     var session_ids: [String]?
     var bridge_protocol: Int?
+    var receipts: [DemoReceipt]?
     var target: String?
     var kind: String?
 }
@@ -299,6 +312,7 @@ struct SecureTaskDemoView: View {
     @State private var sessionExamples: [String]?
     @State private var sessionError = false
     @State private var bridgeCheckStatus: String?
+    @State private var showRecentReceipts = false
 
     private var terminal: Bool {
         ["finished", "cancelled", "interrupted", "checksum_complete", "checksum_failed"].contains(events.last?.stage ?? "")
@@ -347,6 +361,10 @@ struct SecureTaskDemoView: View {
                     .pickerStyle(.menu)
                     .disabled(targetLocked)
                     .accessibilityIdentifier("demo.target")
+                    if !targetLocked {
+                        Button("查看最近任务回执") { showRecentReceipts = true }
+                            .accessibilityIdentifier("demo.history.open")
+                    }
                     if targetLocked {
                         Text("任务编号：\(taskID)").font(.caption).accessibilityIdentifier("demo.task.id")
                     }
@@ -395,6 +413,11 @@ struct SecureTaskDemoView: View {
             .disabled(busy)
         }
         .navigationTitle("加密任务演示")
+        .sheet(isPresented: $showRecentReceipts) {
+            if let endpoint, let token {
+                RecentDemoReceiptsView(endpoint: endpoint, token: token, target: executionTarget)
+            }
+        }
         .confirmationDialog("清除本机配对与任务记录？", isPresented: $confirmForget, titleVisibility: .visible) {
             Button("清除本机记录", role: .destructive, action: forget)
         } message: {
@@ -603,7 +626,7 @@ struct SecureTaskDemoView: View {
                     bridgeCheckStatus = "连接正常，但当前桥接不支持此项检查"
                 } else if reply.error == nil, reply.bridge_protocol == 1, reply.token == nil,
                           reply.id == nil, reply.target == nil, reply.events == nil,
-                          reply.session_ids == nil, reply.kind == nil {
+                          reply.session_ids == nil, reply.receipts == nil, reply.kind == nil {
                     bridgeCheckStatus = "桥接可达，证书和配对均已通过验证"
                 } else {
                     bridgeCheckStatus = "桥接返回了无法识别的检查结果"
@@ -792,6 +815,139 @@ struct SecureTaskDemoView: View {
             } catch {
                 status = "提交未确认，可以用同一任务编号重试"
             }
+        }
+    }
+}
+
+@MainActor
+private struct RecentDemoReceiptsView: View {
+    let endpoint: DemoEndpoint
+    let token: String
+    let target: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var rows: [DemoReceipt]?
+    @State private var selected: DemoReceipt?
+    @State private var events: [DemoEvent] = []
+    @State private var message: String?
+    @State private var revision = 0
+
+    private var targetName: String { target == "windows" ? "Windows" : "Linux（模拟 SSH）" }
+
+    var body: some View {
+        NavigationView {
+            List {
+                Text(targetName).accessibilityIdentifier("demo.history.target")
+                if let selected {
+                    Text("任务编号：\(selected.id)").accessibilityIdentifier("demo.history.id")
+                    Button("返回最近回执") {
+                        selectedRow(nil)
+                    }
+                    .accessibilityIdentifier("demo.history.back")
+                    ForEach(events) { event in
+                        Text(event.label).accessibilityIdentifier("demo.history.event.\(event.seq)")
+                    }
+                    if let result = events.last?.result {
+                        Text("SHA-256：\(result.digest)")
+                            .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                    }
+                } else if let rows {
+                    if rows.isEmpty { Text("当前配对在此目标没有最近回执") }
+                    ForEach(rows) { row in
+                        Button {
+                            selectedRow(row)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(row.name)
+                                Text(row.id).font(.system(.caption, design: .monospaced))
+                            }
+                        }
+                        .accessibilityIdentifier("demo.history.row.\(row.id)")
+                    }
+                }
+                if let message {
+                    Text(message).foregroundColor(.secondary)
+                        .accessibilityIdentifier("demo.history.message")
+                }
+                Button("刷新") { revision += 1 }
+                    .accessibilityIdentifier("demo.history.refresh")
+            }
+            .navigationTitle("最近任务回执")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }.accessibilityIdentifier("demo.history.close")
+                }
+            }
+            .task(id: revision) { await fetch() }
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    private func selectedRow(_ row: DemoReceipt?) {
+        selected = row
+        events = []
+        message = nil
+        revision += 1
+    }
+
+    private func fetch() async {
+        let row = selected
+        let requestRevision = revision
+        message = "正在读取…"
+        if row == nil { rows = nil } else { events = [] }
+        let payload = row.map {
+            DemoPayload(action: "events", token: token, id: $0.id, after: 0, target: target)
+        } ?? DemoPayload(action: "recent_receipts", token: token, target: target)
+        do {
+            let reply = try await DemoConnection(endpoint).call(payload)
+            guard !Task.isCancelled, revision == requestRevision else { return }
+            if reply.error == "not_paired" {
+                message = "本机配对已失效"
+            } else if reply.error == "invalid_request", row == nil {
+                message = "当前桥接不支持最近回执"
+            } else if reply.error == "unknown_task", row != nil {
+                message = "该任务回执已不可用"
+            } else if reply.error == nil, reply.target == target, reply.token == nil {
+                if let row, reply.id == row.id, reply.receipts == nil,
+                   let received = reply.events, validEvents(received, kind: row.kind) {
+                    events = received
+                    message = nil
+                } else if row == nil, reply.id == nil, reply.events == nil, let received = reply.receipts,
+                          received.count <= 10, Set(received.map(\.id)).count == received.count,
+                          received.allSatisfy({ $0.isValid(for: target) }) {
+                    rows = received
+                    message = nil
+                } else {
+                    message = "桥接返回的任务回执格式无效"
+                }
+            } else {
+                message = "桥接未确认任务或目标"
+            }
+        } catch DemoNetworkError.fingerprintMismatch {
+            guard !Task.isCancelled, revision == requestRevision else { return }
+            message = "桥接证书指纹不匹配，已拒绝连接"
+        } catch {
+            guard !Task.isCancelled, revision == requestRevision else { return }
+            message = "未能读取回执，可刷新重试"
+        }
+    }
+
+    private func validEvents(_ rows: [DemoEvent], kind: String) -> Bool {
+        guard !rows.isEmpty, rows.count <= 3 else { return false }
+        let stages = rows.map(\.stage)
+        let allowed: [[String]]
+        if kind == "checksum" {
+            allowed = [["queued", "checksumming", "checksum_complete"],
+                       ["queued", "checksumming", "checksum_failed"], ["queued", "interrupted"],
+                       ["queued", "checksumming", "interrupted"], ["queued", "checksumming"], ["queued"]]
+        } else {
+            allowed = [["queued"], ["queued", "working"], ["queued", "working", "finished"],
+                       ["queued", "cancelled"], ["queued", "working", "cancelled"],
+                       ["queued", "interrupted"], ["queued", "working", "interrupted"]]
+        }
+        return allowed.contains(stages) && rows.enumerated().allSatisfy { offset, event in
+            event.seq == offset + 1 &&
+                (event.stage == "checksum_complete" ? event.result?.valid == true : event.result == nil)
         }
     }
 }
