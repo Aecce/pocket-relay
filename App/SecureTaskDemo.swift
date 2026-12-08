@@ -89,6 +89,7 @@ private struct DemoReply: Decodable {
     var id: String?
     var events: [DemoEvent]?
     var session_ids: [String]?
+    var bridge_protocol: Int?
     var target: String?
     var kind: String?
 }
@@ -297,6 +298,7 @@ struct SecureTaskDemoView: View {
     @State private var copiedChecksum = false
     @State private var sessionExamples: [String]?
     @State private var sessionError = false
+    @State private var bridgeCheckStatus: String?
 
     private var terminal: Bool {
         ["finished", "cancelled", "interrupted", "checksum_complete", "checksum_failed"].contains(events.last?.stage ?? "")
@@ -336,6 +338,7 @@ struct SecureTaskDemoView: View {
                     SecureField("一次性配对码", text: $pairingCode).textInputAutocapitalization(.never).autocorrectionDisabled()
                     Button("配对", action: pair).accessibilityIdentifier("demo.pair")
                 } else {
+                    bridgeCheckSection
                     sessionExamplesSection
                     Picker("模拟目标", selection: $executionTarget) {
                         Text("Windows").tag("windows")
@@ -561,6 +564,7 @@ struct SecureTaskDemoView: View {
     }
 
     private func forget() {
+        bridgeCheckStatus = nil
         sessionExamples = nil
         sessionError = false
         do { try SavedDemoSession.remove(account: storageAccount) }
@@ -573,6 +577,45 @@ struct SecureTaskDemoView: View {
         token = nil
         pairingCode = ""
         status = "尚未配对"
+    }
+
+    @ViewBuilder
+    private var bridgeCheckSection: some View {
+        Button("检查桥接连接", action: checkBridge)
+            .accessibilityIdentifier("demo.bridge.check")
+        if let bridgeCheckStatus {
+            Text(bridgeCheckStatus).font(.caption).foregroundColor(.secondary)
+                .accessibilityIdentifier("demo.bridge.result")
+        }
+    }
+
+    private func checkBridge() {
+        guard !busy, let endpoint, let token else { return }
+        busy = true
+        bridgeCheckStatus = "正在检查桥接连接…"
+        Task {
+            defer { busy = false }
+            do {
+                let reply = try await DemoConnection(endpoint).call(.init(action: "health", token: token))
+                if reply.error == "not_paired" {
+                    bridgeCheckStatus = "连接正常，但本机配对已失效"
+                } else if reply.error == "invalid_request" {
+                    bridgeCheckStatus = "连接正常，但当前桥接不支持此项检查"
+                } else if reply.error == nil, reply.bridge_protocol == 1, reply.token == nil,
+                          reply.id == nil, reply.target == nil, reply.events == nil,
+                          reply.session_ids == nil, reply.kind == nil {
+                    bridgeCheckStatus = "桥接可达，证书和配对均已通过验证"
+                } else {
+                    bridgeCheckStatus = "桥接返回了无法识别的检查结果"
+                }
+            } catch DemoNetworkError.fingerprintMismatch {
+                bridgeCheckStatus = "桥接证书指纹不匹配，已拒绝连接"
+            } catch DemoNetworkError.response {
+                bridgeCheckStatus = "未收到有效的桥接回复"
+            } catch {
+                bridgeCheckStatus = "未能连接桥接，请检查 Wi-Fi、地址和端口"
+            }
+        }
     }
 
     @ViewBuilder
