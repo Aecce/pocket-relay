@@ -87,9 +87,17 @@ jobs:
           if not events or any(len(event) != 2 for event in events):
               raise SystemExit("Invalid recovery audit")
           task = events[0][1]
-          if str(uuid.UUID(task)) != task or events != [[action, task] for action in ("start", "drop", "resume")]:
+          if str(uuid.UUID(task)) != task or events[:3] != [[action, task] for action in ("start", "drop", "resume")]:
               raise SystemExit("Recovery did not use exactly one start for the original task")
+          if len(events) != 7:
+              raise SystemExit("Expected one new task, one cancel and two reads of the cancelled receipt")
+          cancelled = events[3][1]
+          if cancelled == task or str(uuid.UUID(cancelled)) != cancelled or events[3:] != [
+              [action, cancelled] for action in ("cancel_start", "cancel_drop", "cancel_read", "cancel_read")
+          ]:
+              raise SystemExit("Cancellation recovery used the wrong task or retried a mutation")
           print("Verified recovery: one start, one drop, one resume, same task ID")
+          print("Verified cancellation: acknowledgement lost, one cancel, two reads of the same task")
           PYAUDIT
       - uses: actions/upload-artifact@v4
         if: always()
