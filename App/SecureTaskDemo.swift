@@ -764,6 +764,20 @@ struct SecureTaskDemoView: View {
                     .init(action: "start", token: token, id: id, target: destination,
                           kind: kind == "demo" ? nil : kind)
                 )
+                if reply.error == "task_limit", reply.id == nil, reply.target == nil {
+                    // This is an explicit rejection, not a lost acknowledgement.
+                    // Do not restore a new task the bridge never accepted.
+                    if !submitted {
+                        do { try save(token: token, id: nil, destination: destination) }
+                        catch {
+                            status = "桥接回执已满，未启动任务；本机仍保留待确认记录"
+                            return
+                        }
+                        clearTask()
+                    }
+                    status = "桥接回执已满，未启动新任务；已有回执仍可读取"
+                    return
+                }
                 guard reply.error == nil, reply.id == id, reply.target == destination,
                       kind == "demo" || reply.kind == kind else {
                     status = ["target_conflict", "kind_conflict"].contains(reply.error ?? "")
