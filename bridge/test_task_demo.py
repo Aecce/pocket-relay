@@ -38,6 +38,24 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(len(token), 64)
         self.assertEqual(self.demo.handle({"action": "pair", "code": code}), {"error": "pair_rejected"})
 
+    def test_full_receipt_store_rejects_new_tasks_but_preserves_original(self):
+        token = self.pair()
+        start = {"action": "start", "token": token, "target": "windows"}
+        stored_ids = [str(uuid.uuid4()) for _ in range(32)]
+        for task_id in stored_ids:
+            self.assertEqual(self.demo.handle(dict(start, id=task_id)),
+                             {"id": task_id, "target": "windows"})
+        overflow = str(uuid.uuid4())
+        self.assertEqual(self.demo.handle(dict(start, id=overflow)), {"error": "task_limit"})
+        self.assertEqual(self.demo.handle(dict(start, id=overflow, kind="checksum")), {"error": "task_limit"})
+        events = dict(start, action="events", after=0)
+        self.assertEqual(self.demo.handle(dict(events, id=overflow)), {"error": "unknown_task"})
+        self.assertEqual(self.demo.handle(dict(start, id=stored_ids[0])),
+                         {"id": stored_ids[0], "target": "windows"})
+        self.assertEqual(self.demo.handle(dict(events, id=stored_ids[0]))["events"],
+                         [{"seq": 1, "stage": "queued"}])
+        self.assertEqual(self.demo.db.execute("SELECT COUNT(*) FROM tasks").fetchone(), (32,))
+
     def test_bridge_health_is_authenticated_read_only_and_shape_checked(self):
         health = {"action": "health", "token": "0" * 64}
         self.assertEqual(self.demo.handle(health), {"error": "not_paired"})

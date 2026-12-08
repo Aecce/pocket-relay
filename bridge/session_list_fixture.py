@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import uuid
 
 from codex_session_probe import _probe
 from task_demo import Demo, make_certificate, serve
@@ -53,6 +54,8 @@ class RecoveryFixture(Demo):
                 raise ConnectionAbortedError("synthetic cancel acknowledgement lost")
             if action == "events" and any(event["stage"] == "cancelled" for event in reply["events"]):
                 self.record("cancel_read", task)
+                if payload["after"] == 0:
+                    self.fill_receipts(payload["token"])
         if action != "events" or task != self.task:
             return reply
         after = payload["after"]
@@ -75,6 +78,15 @@ class RecoveryFixture(Demo):
             reply = super().handle(payload)
             self.record("resume", task)
         return reply
+
+    def fill_receipts(self, token):
+        # Fill spare slots with synthetic data after the App verifies that the
+        # cancelled receipt survived relaunch. Exercise the real admission limit.
+        used = self.db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+        for _ in range(32 - used):
+            task_id = str(uuid.uuid4())
+            result = super().handle({"action": "start", "token": token, "id": task_id})
+            assert result == {"id": task_id}
 
 
 def provider(mode):
