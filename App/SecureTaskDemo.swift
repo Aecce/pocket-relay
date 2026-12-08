@@ -285,6 +285,8 @@ struct SecureTaskDemoView: View {
     @State private var taskKind = "demo"
     @State private var events: [DemoEvent] = []
     @State private var paused = false
+    @State private var receiptReadStopped = false
+    @State private var receiptWasMissing = false
     @State private var busy = false
     @State private var restored = false
     @State private var storageAvailable = false
@@ -301,7 +303,7 @@ struct SecureTaskDemoView: View {
     }
 
     private var canCancel: Bool {
-        submitted && targetLocked && taskKind == "demo" && !events.isEmpty && !terminal
+        submitted && targetLocked && taskKind == "demo" && !events.isEmpty && !terminal && !receiptReadStopped
     }
 
     private var demoLoopback: Bool {
@@ -345,7 +347,7 @@ struct SecureTaskDemoView: View {
                     if targetLocked {
                         Text("任务编号：\(taskID)").font(.caption).accessibilityIdentifier("demo.task.id")
                     }
-                    if !terminal {
+                    if !terminal && (!receiptReadStopped || receiptWasMissing) {
                         Button(targetLocked ? "重发同一任务" : "开始模拟任务") {
                             start(kind: targetLocked ? taskKind : "demo")
                         }
@@ -355,7 +357,10 @@ struct SecureTaskDemoView: View {
                                 .accessibilityIdentifier("demo.checksum")
                         }
                     }
-                    if submitted && !terminal {
+                    if receiptReadStopped {
+                        Button("重新检查原任务回执", action: retryReceipt)
+                            .accessibilityIdentifier("demo.receipt.retry")
+                    } else if submitted && !terminal {
                         Button(paused ? "恢复并补看进度" : "暂停接收进度") { paused.toggle() }
                             .accessibilityIdentifier("demo.pause")
                     }
@@ -398,8 +403,8 @@ struct SecureTaskDemoView: View {
         } message: {
             Text("只会停止当前编号的内置模拟任务，不影响其他任务或样本校验。")
         }
-        .task(id: submitted && !paused ? pollRevision : -1) {
-            guard submitted, targetLocked, !paused, let endpoint, let token else { return }
+        .task(id: submitted && !paused && !receiptReadStopped ? pollRevision : -1) {
+            guard submitted, targetLocked, !paused, !receiptReadStopped, let endpoint, let token else { return }
             let id = taskID
             let destination = executionTarget
             while !Task.isCancelled && !terminal {
@@ -410,15 +415,16 @@ struct SecureTaskDemoView: View {
                     )
                     guard !Task.isCancelled, taskID == id, executionTarget == destination, !paused else { return }
                     if reply.error == "unknown_task" {
-                        status = "桥接没有找到此目标的任务回执，未自动重发"
+                        stopReadingReceipt("桥接没有找到此目标的任务回执，未自动重发",
+                                           allowExplicitResubmit: events.isEmpty)
                         return
                     }
                     if reply.error == "not_paired" {
-                        status = "此配对已失效，未自动重发"
+                        stopReadingReceipt("此配对已失效，未自动重发")
                         return
                     }
                     guard reply.error != "invalid_request", reply.error != nil || reply.target == destination else {
-                        status = "桥接未确认任务目标，未读取进度。请核对桥接版本"
+                        stopReadingReceipt("桥接未确认任务目标，未读取进度。请核对桥接版本")
                         return
                     }
                     let fresh = reply.events ?? []
@@ -430,12 +436,16 @@ struct SecureTaskDemoView: View {
                                       ? taskKind == "checksum" && event.result?.valid == true
                                       : event.result == nil)
                           }) else {
-                        status = "无法读取这个任务"
+                        stopReadingReceipt("无法读取这个任务")
                         return
                     }
                     events.append(contentsOf: fresh)
                     status = events.last?.label ?? "等待进度"
                     if terminal { cancellationNotice = nil }
+                } catch DemoNetworkError.fingerprintMismatch {
+                    guard !Task.isCancelled, taskID == id, executionTarget == destination, !paused else { return }
+                    stopReadingReceipt("桥接证书指纹不匹配，已停止读取。请先在 Windows 核对证书")
+                    return
                 } catch {
                     guard !Task.isCancelled, taskID == id, executionTarget == destination, !paused else { return }
                     status = "连接中断，正在重试…"
@@ -464,6 +474,21 @@ struct SecureTaskDemoView: View {
             #endif
             restore()
         }
+    }
+
+    private func stopReadingReceipt(_ reason: String, allowExplicitResubmit: Bool = false) {
+        status = reason
+        receiptWasMissing = allowExplicitResubmit
+        receiptReadStopped = true
+    }
+
+    private func retryReceipt() {
+        guard submitted, targetLocked, receiptReadStopped, !busy else { return }
+        status = "正在重新检查原任务回执…"
+        pollRevision += 1
+        paused = false
+        receiptReadStopped = false
+        receiptWasMissing = false
     }
 
     private func restore() {
@@ -514,6 +539,8 @@ struct SecureTaskDemoView: View {
     private func clearTask() {
         copiedChecksum = false
         cancellationNotice = nil
+        receiptReadStopped = false
+        receiptWasMissing = false
         taskID = UUID().uuidString.lowercased()
         submitted = false
         targetLocked = false
@@ -701,6 +728,8 @@ struct SecureTaskDemoView: View {
                     return
                 }
                 pollRevision += 1
+                receiptReadStopped = false
+                receiptWasMissing = false
                 submitted = true
                 paused = false
             } catch {
