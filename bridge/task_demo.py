@@ -16,7 +16,7 @@ import time
 import uuid
 from pathlib import Path
 
-from codex_session_probe import ProbeError
+from codex_session_probe import ProbeError, list_saved_session_ids
 from pocket_relay import bind_host
 
 MAX_FRAME = 4096
@@ -62,9 +62,11 @@ def exclusive_directory(directory):
 
 
 class Demo:
-    def __init__(self, clock=time.monotonic, db_path=":memory:", re_pair=False, *, read_examples=None):
-        # Injection is for the loopback test harness only; the normal CLI never sets it.
+    def __init__(self, clock=time.monotonic, db_path=":memory:", re_pair=False, *,
+                 read_examples=None, read_codex_sessions=None):
+        # The examples and explicitly enabled real provider are separate routes.
         self.read_examples = read_examples
+        self.read_codex_sessions = read_codex_sessions
         self.clock = clock
         self.code = secrets.token_hex(16)
         self.expires = clock() + 600
@@ -128,6 +130,14 @@ class Demo:
                 "ORDER BY rowid DESC LIMIT ?", (target, self.token_digest, RECENT_RECEIPT_LIMIT)
             ).fetchall()
             return {"target": target, "receipts": [{"id": task, "kind": kind} for task, kind in rows]}
+        if action == "codex_sessions" and keys == {"action", "token"}:
+            if self.read_codex_sessions is None:
+                return {"error": "codex_sessions_disabled"}
+            try:
+                entries = self.read_codex_sessions()
+            except (ProbeError, OSError, RuntimeError):
+                return {"error": "codex_sessions_unavailable"}
+            return {"session_ids": entries}
         if action == "session_examples" and keys == {"action", "token"}:
             try:
                 entries = self.read_examples() if self.read_examples is not None else list(SESSION_EXAMPLES)
@@ -317,6 +327,23 @@ def serve(bind, port, cert, key, demo):
                     continue
 
 
+def configured_codex_reader(executable, workspace):
+    """Bind a fixed local executable and workspace. No launch until a read."""
+    if not executable.is_absolute() or not workspace.is_absolute():
+        raise ValueError("Use absolute local paths for the Codex executable and workspace.")
+    try:
+        executable = executable.resolve(strict=True)
+        workspace = workspace.resolve(strict=True)
+        if not executable.is_file() or not workspace.is_dir():
+            raise ValueError
+        if sys.platform == "win32" and executable.suffix.lower() != ".exe":
+            raise ValueError
+    except (OSError, RuntimeError, ValueError):
+        raise ValueError("Choose a Codex executable file and an existing workspace directory.") from None
+
+    return lambda: list_saved_session_ids(executable, workspace, timeout=4)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bind", type=bind_host, default="127.0.0.1")
@@ -324,7 +351,21 @@ def main():
     parser.add_argument("--openssl", default="openssl", help="OpenSSL executable for temporary certificates")
     parser.add_argument("--state-dir", type=Path, help="Keep the TLS identity, pairing and task receipts here")
     parser.add_argument("--re-pair", action="store_true", help="Replace the paired device; keep all task receipts")
+    parser.add_argument("--enable-codex-session-list", action="store_true",
+                        help="Allow the paired device to read Codex session IDs from one workspace")
+    parser.add_argument("--codex-exe", type=Path, help="Absolute path to a local Codex executable")
+    parser.add_argument("--codex-workspace", type=Path, help="Absolute path to a single allowed workspace")
     args = parser.parse_args()
+    read_codex_sessions = None
+    if args.enable_codex_session_list:
+        if args.codex_exe is None or args.codex_workspace is None:
+            parser.error("--enable-codex-session-list requires --codex-exe and --codex-workspace.")
+        try:
+            read_codex_sessions = configured_codex_reader(args.codex_exe, args.codex_workspace)
+        except ValueError as error:
+            parser.error(str(error))
+    elif args.codex_exe is not None or args.codex_workspace is not None:
+        parser.error("Codex paths require explicit --enable-codex-session-list.")
     if args.re_pair and args.state_dir is None:
         parser.error("--re-pair requires --state-dir.")
     if not 0 <= args.port <= 65535:
@@ -333,7 +374,7 @@ def main():
         if args.state_dir is None:
             with tempfile.TemporaryDirectory(prefix="pocket-relay-demo-") as directory:
                 cert, key = make_certificate(Path(directory), args.openssl)
-                serve(args.bind, args.port, cert, key, Demo())
+                serve(args.bind, args.port, cert, key, Demo(read_codex_sessions=read_codex_sessions))
         else:
             args.state_dir.mkdir(mode=0o700, exist_ok=True)
             with exclusive_directory(args.state_dir):
@@ -346,7 +387,8 @@ def main():
                         c.replace(cert)
                 if not cert.is_file() or not key.is_file():
                     raise OSError("Incomplete TLS identity; do not discard an existing receipt database to repair it")
-                demo = Demo(db_path=args.state_dir / "receipts.sqlite3", re_pair=args.re_pair)
+                demo = Demo(db_path=args.state_dir / "receipts.sqlite3", re_pair=args.re_pair,
+                            read_codex_sessions=read_codex_sessions)
                 try:
                     serve(args.bind, args.port, cert, key, demo)
                 finally:

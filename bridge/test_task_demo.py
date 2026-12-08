@@ -14,7 +14,7 @@ from unittest.mock import patch
 import uuid
 from pathlib import Path
 
-from task_demo import Demo, checksum_sample, exchange
+from task_demo import Demo, checksum_sample, configured_codex_reader, exchange
 
 BRIDGE = str(Path(__file__).with_name("task_demo.py"))
 SESSION_FIXTURE = str(Path(__file__).with_name("session_list_fixture.py"))
@@ -198,6 +198,41 @@ class ProtocolTest(unittest.TestCase):
             with self.subTest(key=key):
                 self.assertEqual(self.demo.handle(dict(request, **{key: value})),
                                  {"error": "invalid_request"})
+
+    def test_codex_list_is_opt_in_and_never_delegates_remote_arguments(self):
+        request = {"action": "codex_sessions", "token": "0" * 64}
+        with patch.object(self.demo, "read_examples", side_effect=AssertionError("wrong provider")):
+            self.assertEqual(self.demo.handle(request), {"error": "not_paired"})
+            token = self.pair()
+            self.assertEqual(self.demo.handle(dict(request, token=token)), {"error": "codex_sessions_disabled"})
+            with patch.object(self.demo, "read_codex_sessions", return_value=["fixture_codex_id"]) as reader:
+                self.assertEqual(self.demo.handle(request), {"error": "not_paired"})
+                request["token"] = token
+                for key, value in {"target": "linux", "cwd": "/other", "path": "/other", "prompt": "text",
+                                   "cursor": "page", "command": "text"}.items():
+                    self.assertEqual(self.demo.handle(dict(request, **{key: value})),
+                                     {"error": "invalid_request"})
+                reader.assert_not_called()
+                self.assertEqual(self.demo.handle(request), {"session_ids": ["fixture_codex_id"]})
+                reader.assert_called_once_with()
+                reader.side_effect = OSError("private path must not be echoed")
+                self.assertEqual(self.demo.handle(request), {"error": "codex_sessions_unavailable"})
+                self.assertEqual(self.demo.db.execute("SELECT COUNT(*) FROM tasks").fetchone(), (0,))
+
+    def test_codex_reader_uses_only_operator_paths_and_is_lazy(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            executable = root / "fixture.exe"
+            executable.touch()
+            workspace = root / "work"
+            workspace.mkdir()
+            with patch("task_demo.list_saved_session_ids", return_value=[]) as probe:
+                reader = configured_codex_reader(executable, workspace)
+                probe.assert_not_called()
+                self.assertEqual(reader(), [])
+                probe.assert_called_once_with(executable, workspace, timeout=4)
+            with self.assertRaises(ValueError):
+                configured_codex_reader(Path("codex.exe"), workspace)
 
     def test_retransmit_does_not_restart_and_resume_does_not_repeat(self):
         token, task = self.pair(), str(uuid.uuid4())
