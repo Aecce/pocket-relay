@@ -20,6 +20,12 @@ final class SecureTaskDemoTests: XCTestCase {
         let app = launch(pin: TaskDemoFixture.fingerprint)
         app.buttons["demo.pair"].tap()
         waitForText(app, "已配对")
+        app.buttons["demo.bridge.check"].tap()
+        let checked = app.staticTexts.matching(identifier: "demo.bridge.result")
+            .matching(NSPredicate(format: "label == %@", "桥接可达，证书和配对均已通过验证"))
+            .firstMatch
+        XCTAssertTrue(checked.waitForExistence(timeout: 12))
+        XCTAssertFalse(app.staticTexts["demo.task.id"].exists, "Connection check must not create a task")
         app.buttons["demo.sessions.open"].tap()
         XCTAssertTrue(app.staticTexts["demo.sessions.heading"].waitForExistence(timeout: 20))
         XCTAssertTrue(app.staticTexts["demo.sessions.empty"].exists)
