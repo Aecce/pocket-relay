@@ -17,6 +17,7 @@ class RecoveryFixture(Demo):
         self.now = 0
         self.phase = "fresh"
         self.task = None
+        self.cancel_task = None
         self.audit = audit
         super().__init__(clock=lambda: self.now, read_examples=read_examples)
 
@@ -37,10 +38,21 @@ class RecoveryFixture(Demo):
             return reply
         action, task = payload.get("action"), payload.get("id")
         if action == "start" and payload.get("kind", "demo") == "demo":
+            if self.phase == "recovered" and task != self.task and reply.get("target") == "windows":
+                self.cancel_task = task if self.cancel_task is None else self.cancel_task
+                self.record("cancel_start", task)
+                return reply
             self.record("start", reply["id"])
             if self.task is None:
                 self.task = task
             return reply
+        if self.cancel_task is not None and task == self.cancel_task:
+            if action == "cancel":
+                # Commit cancellation but deliberately lose the acknowledgement.
+                self.record("cancel_drop", task)
+                raise ConnectionAbortedError("synthetic cancel acknowledgement lost")
+            if action == "events" and any(event["stage"] == "cancelled" for event in reply["events"]):
+                self.record("cancel_read", task)
         if action != "events" or task != self.task:
             return reply
         after = payload["after"]
