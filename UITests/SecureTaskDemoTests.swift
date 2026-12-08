@@ -86,6 +86,29 @@ final class SecureTaskDemoTests: XCTestCase {
         XCTAssertTrue(copied.waitForExistence(timeout: 15))
         reopened.buttons["demo.advance"].tap()
         XCTAssertFalse(copy.exists)
+        XCTAssertFalse(reopened.buttons["demo.cancel"].exists)
+        reopened.buttons["demo.start"].tap()
+        let cancel = reopened.buttons["demo.cancel"]
+        XCTAssertTrue(cancel.waitForExistence(timeout: 15))
+        let cancelledTask = reopened.staticTexts["demo.task.id"].label
+        XCTAssertNotEqual(cancelledTask, originalTask)
+        cancel.tap()
+        let alert = reopened.alerts.firstMatch
+        XCTAssertTrue(alert.buttons["返回"].waitForExistence(timeout: 10))
+        alert.buttons["返回"].tap()
+        waitForText(reopened, "任务已接收")
+        cancel.tap()
+        alert.buttons["确认取消"].tap()
+        waitForText(reopened, "模拟任务已取消", timeout: 20)
+        XCTAssertEqual(reopened.staticTexts["demo.task.id"].label, cancelledTask)
+        XCTAssertFalse(cancel.exists)
+        reopened.terminate()
+
+        let afterCancel = launch(pin: TaskDemoFixture.fingerprint)
+        waitForText(afterCancel, "模拟任务已取消", timeout: 20)
+        XCTAssertEqual(afterCancel.staticTexts["demo.task.id"].label, cancelledTask)
+        XCTAssertEqual(afterCancel.staticTexts.matching(identifier: "demo.event.2").count, 1)
+        XCTAssertFalse(afterCancel.buttons["demo.cancel"].exists)
     }
 
     func testPairingExplainsWhichInputNeedsCorrection() {
