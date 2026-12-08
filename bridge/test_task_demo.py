@@ -42,6 +42,51 @@ class ProtocolTest(unittest.TestCase):
         self.now += 600
         self.assertEqual(self.demo.handle({"action": "pair", "code": self.demo.code}), {"error": "pair_rejected"})
 
+    def test_cancel_is_scoped_idempotent_and_persists_after_restart(self):
+        with tempfile.TemporaryDirectory() as folder:
+            db = Path(folder) / "state.sqlite"
+            demo = Demo(clock=lambda: self.now, db_path=str(db))
+            token = demo.handle({"action": "pair", "code": demo.code})["token"]
+            task = str(uuid.uuid4())
+            start = {"action": "start", "token": token, "id": task, "target": "linux"}
+            cancel = dict(start, action="cancel")
+            self.assertEqual(demo.handle(start), {"id": task, "target": "linux"})
+            for request, error in [
+                (dict(cancel, token="0" * 64), "not_paired"),
+                (dict(cancel, target="windows"), "unknown_task"),
+                (dict(cancel, target=None), "invalid_target"),
+                (dict(cancel, command="ignored"), "invalid_request"),
+            ]:
+                self.assertEqual(demo.handle(request), {"error": error})
+            self.now += 4
+            read = dict(start, action="events", after=0)
+            self.assertEqual([e["stage"] for e in demo.handle(read)["events"]], ["queued", "working"])
+            self.assertEqual(demo.handle(cancel), {"id": task, "target": "linux"})
+            self.now += 20
+            demo.db.close()
+            rebooted = Demo(clock=lambda: self.now, db_path=str(db))
+            try:
+                self.assertEqual(rebooted.handle(cancel), {"id": task, "target": "linux"})
+                self.assertEqual(rebooted.handle(start), {"id": task, "target": "linux"})
+                self.assertEqual(rebooted.handle(dict(read, after=2))["events"],
+                                 [{"seq": 3, "stage": "cancelled"}])
+                self.assertEqual(rebooted.handle(dict(read, after=3))["events"], [])
+            finally:
+                rebooted.db.close()
+
+    def test_cancel_never_relabels_completed_or_checksum_tasks(self):
+        token = self.pair()
+        start = {"action": "start", "token": token, "id": str(uuid.uuid4()), "target": "windows"}
+        self.demo.handle(start)
+        self.now += 8
+        self.assertEqual(self.demo.handle(dict(start, action="cancel")), {"error": "already_finished"})
+        self.assertEqual(self.demo.handle(dict(start, action="events", after=2))["events"],
+                         [{"seq": 3, "stage": "finished"}])
+        checksum = dict(start, id=str(uuid.uuid4()), kind="checksum")
+        self.demo.handle(checksum)
+        self.assertEqual(self.demo.handle(dict(start, id=checksum["id"], action="cancel")),
+                         {"error": "unsupported_kind"})
+
     def test_no_auth_or_shell_work(self):
         self.assertEqual(self.demo.handle({"action": "start", "token": "b" * 64}), {"error": "not_paired"})
         token = self.pair()

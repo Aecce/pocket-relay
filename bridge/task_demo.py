@@ -25,6 +25,7 @@ TARGETS = ("windows", "linux")
 KINDS = ("demo", "checksum")
 START_KEYS = {"action", "token", "id"}
 EVENT_KEYS = {"action", "token", "id", "after"}
+CANCEL_KEYS = {"action", "token", "id", "target"}
 HEX = re.compile(r"[0-9a-f]+")
 FIXTURE = b"Pocket Relay sample v1\n" * 4096
 # Synthetic, public test values. Never query Codex or read local history here.
@@ -82,6 +83,8 @@ class Demo:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'demo'")
             if "result" not in columns:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN result TEXT")
+            if "cancelled" not in columns:
+                self.db.execute("ALTER TABLE tasks ADD COLUMN cancelled INTEGER NOT NULL DEFAULT 0")
             if re_pair:
                 self.db.execute("DELETE FROM pairing")
         row = self.db.execute("SELECT digest FROM pairing WHERE id=1").fetchone()
@@ -149,6 +152,8 @@ class Demo:
             if "kind" in payload:
                 reply["kind"] = kind
             return reply
+        if action == "cancel" and keys == CANCEL_KEYS:
+            return self.cancel_demo(payload["id"], payload["target"])
         if action == "events" and EVENT_KEYS <= keys <= EVENT_KEYS | {"target"}:
             task = payload.get("id")
             after = payload.get("after")
@@ -156,11 +161,11 @@ class Demo:
             if "target" in payload and requested_target not in TARGETS:
                 return {"error": "invalid_target"}
             row = (self.db.execute(
-                "SELECT target, boot, started, progress, kind, result FROM tasks WHERE id = ?", (task,)
+                "SELECT target, boot, started, progress, kind, result, cancelled FROM tasks WHERE id = ?", (task,)
             ).fetchone() if isinstance(task, str) else None)
             if row is None or (requested_target is not None and requested_target != row[0]):
                 return {"error": "unknown_task"}
-            _, boot, started, progress, kind, result = row
+            _, boot, started, progress, kind, result, cancelled = row
             if type(after) is not int or not 0 <= after <= len(STEPS):
                 return {"error": "invalid_cursor"}
             if kind == "checksum":
@@ -171,9 +176,10 @@ class Demo:
                     stages.append("interrupted")
                 return self.event_reply(task, after, stages, json.loads(result) if result else None,
                                         target=requested_target)
-            if boot == self.boot:
-                elapsed = self.clock() - started
-                latest = max(progress, sum(delay <= elapsed for delay, _ in STEPS))
+            if cancelled:
+                stages = [stage for _, stage in STEPS[:progress]] + ["cancelled"]
+            elif boot == self.boot:
+                latest = self.demo_progress(started, progress)
                 if latest > progress:
                     with self.db:
                         self.db.execute("UPDATE tasks SET progress = ? WHERE id = ?", (latest, task))
@@ -184,6 +190,34 @@ class Demo:
                     stages.append("interrupted")
             return self.event_reply(task, after, stages, target=requested_target)
         return {"error": "invalid_request"}
+
+    def demo_progress(self, started, progress):
+        elapsed = self.clock() - started
+        return max(progress, sum(delay <= elapsed for delay, _ in STEPS))
+
+    def cancel_demo(self, task, target):
+        if target not in TARGETS:
+            return {"error": "invalid_target"}
+        row = (self.db.execute(
+            "SELECT target, boot, started, progress, kind, cancelled FROM tasks WHERE id = ?", (task,)
+        ).fetchone() if isinstance(task, str) else None)
+        if row is None or row[0] != target:
+            return {"error": "unknown_task"}
+        _, boot, started, progress, kind, cancelled = row
+        if kind != "demo":
+            return {"error": "unsupported_kind"}
+        if not cancelled:
+            if progress == len(STEPS):
+                return {"error": "already_finished"}
+            if boot != self.boot:
+                return {"error": "interrupted"}
+            latest = self.demo_progress(started, progress)
+            with self.db:
+                self.db.execute("UPDATE tasks SET progress = ?, cancelled = ? WHERE id = ?",
+                                (latest, int(latest < len(STEPS)), task))
+            if latest == len(STEPS):
+                return {"error": "already_finished"}
+        return {"id": task, "target": target}
 
     def run_checksum(self, task):
         with self.db:
