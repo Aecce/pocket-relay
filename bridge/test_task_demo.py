@@ -488,6 +488,67 @@ class TLSSubprocessTest(unittest.TestCase):
         self.assertEqual(call(request), {"error": "session_list_unavailable"})
 
     @unittest.skipUnless(shutil.which("openssl"), "OpenSSL not installed")
+    def test_headless_codex_list_default_disabled(self):
+        _, call, _, code = self.launch()
+        self.assertEqual(call({"action": "codex_sessions"}), {"error": "not_paired"})
+        token = call({"action": "pair", "code": code})["token"]
+        self.assertEqual(call({"action": "codex_sessions", "token": token}),
+                         {"error": "codex_sessions_disabled"})
+
+    @unittest.skipUnless(shutil.which("openssl"), "OpenSSL not installed")
+    def test_headless_codex_list_through_production_bridge(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        workspace = root / "workspace"
+        workspace.mkdir()
+        # Intentionally not executable, even on Windows. The test replaces only
+        # the final process command, exercising production startup and binding.
+        executable = root / "fixture.exe"
+        executable.touch()
+        audit = root / "provider-starts.txt"
+        launcher = root / "start-test-bridge.py"
+        launcher.write_text(
+            "from itertools import chain, repeat\n"
+            "from pathlib import Path\n"
+            "import sys\n"
+            f"sys.path.insert(0, {str(Path(BRIDGE).resolve().parent)!r})\n"
+            "import codex_session_probe as probe\n"
+            "import task_demo\n"
+            "launch = probe._probe\n"
+            "modes = chain(('empty', 'codex-rows'), repeat('out-of-scope'))\n"
+            "def launch_fixture(argv, workspace, timeout):\n"
+            f"    assert argv == {[str(executable), 'app-server', '--listen', 'stdio://']!r}\n"
+            f"    assert workspace == Path({str(workspace)!r}) and timeout == 4\n"
+            "    mode = next(modes)\n"
+            f"    with Path({str(audit)!r}).open('a', encoding='utf-8') as log:\n"
+            "        log.write(mode + '\\n')\n"
+            f"    return launch([sys.executable, {str(Path(SESSION_FIXTURE).resolve())!r}, "
+            "'--provider', mode], workspace, timeout)\n"
+            "probe._probe = launch_fixture\n"
+            "sys.exit(task_demo.main())\n",
+            encoding="utf-8",
+        )
+        _, call, _, code = self.launch(
+            "--enable-codex-session-list", "--codex-exe", str(executable),
+            "--codex-workspace", str(workspace), script=str(launcher)
+        )
+        request = {"action": "codex_sessions"}
+        with self.assertRaisesRegex(ValueError, "certificate mismatch"):
+            call(request, expected="0" * 64)
+        self.assertEqual(call(request), {"error": "not_paired"})
+        token = call({"action": "pair", "code": code})["token"]
+        request["token"] = token
+        self.assertEqual(call(dict(request, workspace="other")), {"error": "invalid_request"})
+        self.assertFalse(audit.exists(), "Neither startup nor rejected requests may start Codex")
+        self.assertEqual(call(request), {"session_ids": []})
+        self.assertEqual(call(request), {"session_ids": ["codex_fixture_a", "codex_fixture_b"]})
+        self.assertEqual(call(request), {"error": "codex_sessions_unavailable"})
+        self.assertEqual(audit.read_text(encoding="utf-8").splitlines(),
+                         ["empty", "codex-rows", "out-of-scope"])
+        for target in ("windows", "linux"):
+            self.assertEqual(call({"action": "recent_receipts", "token": token, "target": target}),
+                             {"target": target, "receipts": []})
+
+    @unittest.skipUnless(shutil.which("openssl"), "OpenSSL not installed")
     def test_inflight_tls_drop_and_reopen_read_original_task(self):
         with tempfile.TemporaryDirectory() as directory:
             audit = Path(directory) / "recovery.txt"
