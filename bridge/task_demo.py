@@ -26,6 +26,7 @@ KINDS = ("demo", "checksum")
 START_KEYS = {"action", "token", "id"}
 EVENT_KEYS = {"action", "token", "id", "after"}
 CANCEL_KEYS = {"action", "token", "id", "target"}
+RECENT_RECEIPT_LIMIT = 10
 HEX = re.compile(r"[0-9a-f]+")
 FIXTURE = b"Pocket Relay sample v1\n" * 4096
 # Synthetic, public test values. Never query Codex or read local history here.
@@ -85,6 +86,8 @@ class Demo:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN result TEXT")
             if "cancelled" not in columns:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN cancelled INTEGER NOT NULL DEFAULT 0")
+            if "owner_digest" not in columns:
+                self.db.execute("ALTER TABLE tasks ADD COLUMN owner_digest TEXT")
             if re_pair:
                 self.db.execute("DELETE FROM pairing")
         row = self.db.execute("SELECT digest FROM pairing WHERE id=1").fetchone()
@@ -114,6 +117,17 @@ class Demo:
         keys = set(payload)
         if action == "health" and keys == {"action", "token"}:
             return {"bridge_protocol": 1}
+        if action == "recent_receipts" and keys == {"action", "token", "target"}:
+            target = payload["target"]
+            if target not in TARGETS:
+                return {"error": "invalid_target"}
+            # New pairing credentials do not inherit the prior device's list.
+            # Legacy receipts remain readable by exact ID, not discoverable here.
+            rows = self.db.execute(
+                "SELECT id, kind FROM tasks WHERE target = ? AND owner_digest = ? "
+                "ORDER BY rowid DESC LIMIT ?", (target, self.token_digest, RECENT_RECEIPT_LIMIT)
+            ).fetchall()
+            return {"target": target, "receipts": [{"id": task, "kind": kind} for task, kind in rows]}
         if action == "session_examples" and keys == {"action", "token"}:
             try:
                 entries = self.read_examples() if self.read_examples is not None else list(SESSION_EXAMPLES)
@@ -144,8 +158,10 @@ class Demo:
                 if self.db.execute("SELECT count(*) FROM tasks").fetchone()[0] >= 32:
                     return {"error": "task_limit"}
                 with self.db:
-                    self.db.execute("INSERT INTO tasks (id, target, boot, started, kind) VALUES (?, ?, ?, ?, ?)",
-                                    (task, target, self.boot, self.clock(), kind))
+                    self.db.execute(
+                        "INSERT INTO tasks (id, target, boot, started, kind, owner_digest) VALUES (?, ?, ?, ?, ?, ?)",
+                        (task, target, self.boot, self.clock(), kind, self.token_digest)
+                    )
                 if kind == "checksum":
                     self.run_checksum(task)
             reply = {"id": task}

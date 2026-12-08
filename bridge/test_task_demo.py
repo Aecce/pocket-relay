@@ -38,6 +38,60 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(len(token), 64)
         self.assertEqual(self.demo.handle({"action": "pair", "code": code}), {"error": "pair_rejected"})
 
+    def test_recent_receipts_are_authenticated_scoped_bounded_and_read_only(self):
+        request = {"action": "recent_receipts", "target": "windows"}
+        self.assertEqual(self.demo.handle(request), {"error": "not_paired"})
+        token = self.pair()
+        request["token"] = token
+        self.assertEqual(self.demo.handle(dict(request, target="localhost")), {"error": "invalid_target"})
+        self.assertEqual(self.demo.handle(dict(request, limit=100)), {"error": "invalid_request"})
+        self.assertEqual(self.demo.handle(request), {"target": "windows", "receipts": []})
+        ids = [str(uuid.uuid4()) for _ in range(12)]
+        for idx, task in enumerate(ids):
+            kind = "checksum" if idx == 11 else "demo"
+            self.demo.handle(dict(request, action="start", id=task, kind=kind))
+        linux = str(uuid.uuid4())
+        self.demo.handle(dict(request, action="start", id=linux, target="linux"))
+        # Retrying an older ID does not move it to the front or recreate it.
+        self.demo.handle(dict(request, action="start", id=ids[0]))
+        before = list(self.demo.db.iterdump())
+        self.assertEqual(self.demo.handle(request), {"target": "windows", "receipts": [
+            {"id": ids[idx], "kind": "checksum" if idx == 11 else "demo"}
+            for idx in range(11, 1, -1)
+        ]})
+        self.assertEqual(self.demo.handle(dict(request, target="linux")),
+                         {"target": "linux", "receipts": [{"id": linux, "kind": "demo"}]})
+        self.assertEqual(list(self.demo.db.iterdump()), before)
+
+    def test_recent_receipts_do_not_expose_prior_pairing_or_unowned_legacy_rows(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "bridge.sqlite3"
+            first = Demo(db_path=path, clock=lambda: self.now)
+            old_token = first.handle({"action": "pair", "code": first.code})["token"]
+            task, legacy, new_task = (str(uuid.uuid4()) for _ in range(3))
+            start = {"action": "start", "token": old_token, "target": "windows"}
+            first.handle(dict(start, id=task))
+            # A row created before attribution was introduced has no owner.
+            first.handle(dict(start, id=legacy))
+            with first.db:
+                first.db.execute("UPDATE tasks SET owner_digest = NULL WHERE id = ?", (legacy,))
+            first.db.close()
+
+            restarted = Demo(db_path=path, clock=lambda: self.now)
+            self.assertEqual(restarted.handle(dict(start, action="recent_receipts")),
+                             {"target": "windows", "receipts": [{"id": task, "kind": "demo"}]})
+            restarted.db.close()
+
+            second = Demo(db_path=path, clock=lambda: self.now, re_pair=True)
+            new_token = second.handle({"action": "pair", "code": second.code})["token"]
+            self.assertEqual(second.handle(dict(start, action="recent_receipts")), {"error": "not_paired"})
+            start["token"] = new_token
+            for task_id in (task, legacy, new_task):
+                second.handle(dict(start, id=task_id))
+            self.assertEqual(second.handle(dict(start, action="recent_receipts")),
+                             {"target": "windows", "receipts": [{"id": new_task, "kind": "demo"}]})
+            second.db.close()
+
     def test_full_receipt_store_rejects_new_tasks_but_preserves_original(self):
         token = self.pair()
         start = {"action": "start", "token": token, "target": "windows"}
