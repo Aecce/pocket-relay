@@ -311,6 +311,8 @@ struct SecureTaskDemoView: View {
     @State private var copiedChecksum = false
     @State private var sessionExamples: [String]?
     @State private var sessionError = false
+    @State private var codexSessionIDs: [String]?
+    @State private var codexListMessage: String?
     @State private var bridgeCheckStatus: String?
     @State private var showRecentReceipts = false
 
@@ -335,7 +337,7 @@ struct SecureTaskDemoView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                Text("仅支持内置模拟任务、样本校验和测试会话列表。不会运行用户命令、连接 SSH 或启动 Codex。")
+                Text("支持内置模拟任务、样本校验和只读会话编号。不会提交 Codex 指令、运行用户命令或连接 SSH。")
                     .foregroundColor(.secondary)
                 Text(status).accessibilityIdentifier("demo.status")
                 if let cancellationNotice {
@@ -354,6 +356,7 @@ struct SecureTaskDemoView: View {
                 } else {
                     bridgeCheckSection
                     sessionExamplesSection
+                    codexSessionListSection
                     Picker("模拟目标", selection: $executionTarget) {
                         Text("Windows").tag("windows")
                         Text("Linux（模拟 SSH）").tag("linux")
@@ -588,6 +591,8 @@ struct SecureTaskDemoView: View {
 
     private func forget() {
         bridgeCheckStatus = nil
+        codexSessionIDs = nil
+        codexListMessage = nil
         sessionExamples = nil
         sessionError = false
         do { try SavedDemoSession.remove(account: storageAccount) }
@@ -665,6 +670,78 @@ struct SecureTaskDemoView: View {
         }
     }
 
+    @ViewBuilder
+    private var codexSessionListSection: some View {
+        Button("读取 Codex 会话编号（只读）", action: readCodexSessionIDs)
+            .accessibilityIdentifier("demo.codex.list")
+        if let codexSessionIDs {
+            Text("桥接配置的工作区（最多 10 个编号）")
+                .accessibilityIdentifier("demo.codex.heading")
+            ForEach(codexSessionIDs, id: \.self) { id in
+                Text(id).font(.system(.caption, design: .monospaced))
+                    .accessibilityIdentifier("demo.codex.id.\(id)")
+            }
+        }
+        if let codexListMessage {
+            Text(codexListMessage).foregroundColor(.secondary)
+                .accessibilityIdentifier("demo.codex.message")
+        }
+        if codexSessionIDs != nil || codexListMessage != nil {
+            Button("收起 Codex 列表") {
+                codexSessionIDs = nil
+                codexListMessage = nil
+            }
+            .accessibilityIdentifier("demo.codex.close")
+        }
+    }
+
+    private func readCodexSessionIDs() {
+        guard !busy, let endpoint, let token else { return }
+        busy = true
+        codexSessionIDs = nil
+        codexListMessage = nil
+        Task {
+            defer { busy = false }
+            do {
+                let reply = try await DemoConnection(endpoint).call(.init(action: "codex_sessions", token: token))
+                switch reply.error {
+                case "codex_sessions_disabled":
+                    codexListMessage = "桥接未开启 Codex 只读列表"
+                case "not_paired":
+                    codexListMessage = "本机配对已失效"
+                case "invalid_request":
+                    codexListMessage = "当前桥接版本不支持 Codex 只读列表"
+                case nil:
+                    guard reply.token == nil, reply.id == nil, reply.events == nil,
+                          reply.target == nil, reply.receipts == nil, reply.kind == nil,
+                          reply.bridge_protocol == nil, let ids = reply.session_ids,
+                          Self.validSessionIDs(ids) else {
+                        codexListMessage = "桥接返回了无效的 Codex 列表"
+                        return
+                    }
+                    if ids.isEmpty { codexListMessage = "指定工作区没有 Codex 会话" }
+                    else { codexSessionIDs = ids }
+                default:
+                    codexListMessage = "未能读取指定工作区的 Codex 会话"
+                }
+            } catch DemoNetworkError.fingerprintMismatch {
+                codexListMessage = "桥接证书指纹不匹配，已拒绝连接"
+            } catch {
+                codexListMessage = "未能连接桥接读取 Codex 列表"
+            }
+        }
+    }
+
+    private static func validSessionIDs(_ ids: [String]) -> Bool {
+        ids.count <= 10 && Set(ids).count == ids.count && ids.allSatisfy { id in
+            let bytes = id.utf8
+            return !bytes.isEmpty && bytes.count <= 128 && bytes.allSatisfy {
+                (48...57).contains($0) || (65...90).contains($0) ||
+                    (97...122).contains($0) || $0 == 45 || $0 == 95
+            }
+        }
+    }
+
     private func readSessionExamples() {
         guard !busy, let endpoint, let token else { return }
         sessionError = false
@@ -674,14 +751,7 @@ struct SecureTaskDemoView: View {
             do {
                 let reply = try await DemoConnection(endpoint).call(.init(action: "session_examples", token: token))
                 guard reply.error == nil, reply.token == nil, let entries = reply.session_ids,
-                      entries.count <= 10, Set(entries).count == entries.count,
-                      entries.allSatisfy({ id in
-                          let bytes = id.utf8
-                          return !bytes.isEmpty && bytes.count <= 128 && bytes.allSatisfy {
-                              (48...57).contains($0) || (65...90).contains($0) ||
-                                  (97...122).contains($0) || $0 == 45 || $0 == 95
-                          }
-                      }) else {
+                      Self.validSessionIDs(entries) else {
                     sessionError = true
                     return
                 }
