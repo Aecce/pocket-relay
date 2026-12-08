@@ -38,6 +38,21 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(len(token), 64)
         self.assertEqual(self.demo.handle({"action": "pair", "code": code}), {"error": "pair_rejected"})
 
+    def test_bridge_health_is_authenticated_read_only_and_shape_checked(self):
+        health = {"action": "health", "token": "0" * 64}
+        self.assertEqual(self.demo.handle(health), {"error": "not_paired"})
+        token = self.pair()
+        self.assertEqual(self.demo.handle(health), {"error": "not_paired"})
+        self.assertEqual(self.demo.handle({"action": "health"}), {"error": "not_paired"})
+        request = dict(health, token=token)
+        self.assertEqual(self.demo.handle(dict(request, target="windows")),
+                         {"error": "invalid_request"})
+        receipt_count = self.demo.db.execute("SELECT COUNT(*) FROM tasks").fetchone()
+        with patch.object(self.demo, "read_examples", side_effect=AssertionError("must not read sessions")):
+            self.assertEqual(self.demo.handle(request), {"bridge_protocol": 1})
+            self.assertEqual(self.demo.handle(request), {"bridge_protocol": 1})
+        self.assertEqual(self.demo.db.execute("SELECT COUNT(*) FROM tasks").fetchone(), receipt_count)
+
     def test_pairing_expires(self):
         self.now += 600
         self.assertEqual(self.demo.handle({"action": "pair", "code": self.demo.code}), {"error": "pair_rejected"})

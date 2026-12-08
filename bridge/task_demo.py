@@ -112,6 +112,8 @@ class Demo:
                 or not hmac.compare_digest(hashlib.sha256(token.encode("ascii")).hexdigest(), self.token_digest)):
             return {"error": "not_paired"}
         keys = set(payload)
+        if action == "health" and keys == {"action", "token"}:
+            return {"bridge_protocol": 1}
         if action == "session_examples" and keys == {"action", "token"}:
             try:
                 entries = self.read_examples() if self.read_examples is not None else list(SESSION_EXAMPLES)
