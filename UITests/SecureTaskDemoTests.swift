@@ -60,12 +60,14 @@ final class SecureTaskDemoTests: XCTestCase {
         for seq in 1...3 {
             XCTAssertFalse(reopened.staticTexts["demo.event.\(seq)"].exists)
         }
-        let resume = reopened.buttons["demo.pause"]
-        XCTAssertTrue(resume.waitForExistence(timeout: 12))
-        resume.tap()
-        XCTAssertEqual(resume.label, "恢复并补看进度")
-        resume.tap()
+        let retry = reopened.buttons["demo.receipt.retry"]
+        XCTAssertTrue(retry.waitForExistence(timeout: 12))
+        XCTAssertFalse(reopened.buttons["demo.pause"].exists)
+        XCTAssertFalse(reopened.buttons["demo.start"].exists)
+        XCTAssertEqual(reopened.staticTexts["demo.task.id"].label, originalTask)
+        retry.tap()
         waitForText(reopened, "模拟任务已完成", timeout: 18)
+        XCTAssertFalse(retry.exists)
         XCTAssertEqual(reopened.staticTexts["demo.task.id"].label, originalTask)
         for seq in 1...3 {
             XCTAssertEqual(reopened.staticTexts.matching(identifier: "demo.event.\(seq)").count, 1)
