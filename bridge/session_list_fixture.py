@@ -14,12 +14,13 @@ from task_demo import Demo, make_certificate, serve
 class RecoveryFixture(Demo):
     """Keep one synthetic task in flight until its progress reader reconnects."""
 
-    def __init__(self, audit, read_examples):
+    def __init__(self, audit, read_examples, read_codex_fixture=None):
         self.now = 0
         self.phase = "fresh"
         self.task = None
         self.cancel_task = None
         self.audit = audit
+        self.read_codex_fixture = read_codex_fixture
         super().__init__(clock=lambda: self.now, read_examples=read_examples)
 
     def record(self, action, task):
@@ -35,6 +36,10 @@ class RecoveryFixture(Demo):
             if payload.get("code") == unexpected_code:
                 return {}
         reply = super().handle(payload)
+        if reply.get("error") == "codex_sessions_disabled" and self.read_codex_fixture is not None:
+            # CI only: exercise the default-disabled response once, then return
+            # empty, nonempty and failing results from the separate fake provider.
+            self.read_codex_sessions = self.read_codex_fixture
         if "error" in reply or not isinstance(payload, dict):
             return reply
         action, task = payload.get("action"), payload.get("id")
@@ -107,7 +112,8 @@ def provider(mode):
     cwd = str(workspace.parent if mode == "out-of-scope" else workspace)
     rows = [{"id": sid, "cwd": cwd, "name": "Synthetic title",
              "preview": "Synthetic private prompt", "path": str(workspace / "private.jsonl")}
-            for sid in ("thr_a", "550e8400-e29b-41d4-a716-446655440000")]
+            for sid in (("codex_fixture_a", "codex_fixture_b") if mode == "codex-rows"
+                        else ("thr_a", "550e8400-e29b-41d4-a716-446655440000"))]
     reply(2, {"data": [] if mode == "empty" else rows, "nextCursor": "not-exported"})
 
 
@@ -115,7 +121,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=48082)
     parser.add_argument("--recovery-audit", type=Path)
-    parser.add_argument("--provider", choices=("empty", "rows", "out-of-scope"))
+    parser.add_argument("--provider", choices=("empty", "rows", "codex-rows", "out-of-scope"))
     args = parser.parse_args()
     if args.provider:
         provider(args.provider)
@@ -125,14 +131,19 @@ def main():
         workspace = folder / "workspace"
         workspace.mkdir()
         modes = chain(("empty", "rows"), repeat("out-of-scope"))
+        codex_modes = chain(("empty", "codex-rows"), repeat("out-of-scope"))
         script = Path(__file__).resolve()
 
         def read_examples():
             return _probe([sys.executable, str(script), "--provider", next(modes)],
                           workspace, timeout=2)
 
+        def read_codex_fixture():
+            return _probe([sys.executable, str(script), "--provider", next(codex_modes)],
+                          workspace, timeout=2)
+
         cert, key = make_certificate(folder, "openssl")
-        demo = (RecoveryFixture(args.recovery_audit, read_examples) if args.recovery_audit
+        demo = (RecoveryFixture(args.recovery_audit, read_examples, read_codex_fixture) if args.recovery_audit
                 else Demo(read_examples=read_examples))
         try:
             serve("127.0.0.1", args.port, cert, key, demo)
