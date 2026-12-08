@@ -18,6 +18,7 @@ final class SecureTaskDemoTests: XCTestCase {
         rejected.terminate()
 
         let app = launch(pin: TaskDemoFixture.fingerprint)
+        XCTAssertFalse(app.buttons["demo.codex.list"].exists)
         app.buttons["demo.pair"].tap()
         waitForText(app, "已配对")
         app.buttons["demo.bridge.check"].tap()
@@ -26,6 +27,21 @@ final class SecureTaskDemoTests: XCTestCase {
             .firstMatch
         XCTAssertTrue(checked.waitForExistence(timeout: 12))
         XCTAssertFalse(app.staticTexts["demo.task.id"].exists, "Connection check must not create a task")
+        let codexList = app.buttons["demo.codex.list"]
+        let codexClose = app.buttons["demo.codex.close"]
+        codexList.tap()
+        waitForText(app, "桥接未开启 Codex 只读列表", element: "demo.codex.message")
+        codexList.tap()
+        waitForText(app, "指定工作区没有 Codex 会话", element: "demo.codex.message")
+        codexList.tap()
+        XCTAssertTrue(app.staticTexts["demo.codex.id.codex_fixture_a"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.staticTexts["demo.codex.id.codex_fixture_b"].exists)
+        XCTAssertFalse(app.staticTexts["demo.sessions.heading"].exists)
+        codexList.tap()
+        waitForText(app, "未能读取指定工作区的 Codex 会话", element: "demo.codex.message")
+        XCTAssertFalse(app.staticTexts["demo.codex.id.codex_fixture_a"].exists)
+        XCTAssertFalse(app.staticTexts["demo.task.id"].exists)
+        codexClose.tap()
         app.buttons["demo.sessions.open"].tap()
         XCTAssertTrue(app.staticTexts["demo.sessions.heading"].waitForExistence(timeout: 20))
         XCTAssertTrue(app.staticTexts["demo.sessions.empty"].exists)
@@ -207,8 +223,9 @@ final class SecureTaskDemoTests: XCTestCase {
         return app
     }
 
-    private func waitForText(_ app: XCUIApplication, _ expected: String, timeout: TimeInterval = 15) {
-        let status = app.staticTexts["demo.status"]
+    private func waitForText(_ app: XCUIApplication, _ expected: String, timeout: TimeInterval = 15,
+                             element: String = "demo.status") {
+        let status = app.staticTexts[element]
         let condition = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", expected), object: status)
         XCTAssertEqual(XCTWaiter.wait(for: [condition], timeout: timeout), .completed, "Actual: \(status.label)")
     }
