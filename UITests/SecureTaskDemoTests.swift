@@ -129,6 +129,22 @@ final class SecureTaskDemoTests: XCTestCase {
         waitForText(afterRejection, "已配对")
         XCTAssertFalse(afterRejection.staticTexts["demo.task.id"].exists)
         XCTAssertFalse(afterRejection.buttons["demo.receipt.retry"].exists)
+
+        selectTarget(afterRejection, "Linux（模拟 SSH）")
+        afterRejection.buttons["demo.history.open"].tap()
+        let originalID = String(originalTask.dropFirst("任务编号：".count))
+        let historyRow = afterRejection.buttons["demo.history.row.\(originalID)"]
+        XCTAssertTrue(historyRow.waitForExistence(timeout: 15))
+        XCTAssertEqual(afterRejection.staticTexts["demo.history.target"].label, "Linux（模拟 SSH）")
+        historyRow.tap()
+        let historyComplete = afterRejection.staticTexts["demo.history.event.3"]
+        XCTAssertTrue(historyComplete.waitForExistence(timeout: 15))
+        XCTAssertEqual(historyComplete.label, "模拟任务已完成")
+        XCTAssertEqual(afterRejection.staticTexts["demo.history.id"].label, originalTask)
+        XCTAssertFalse(afterRejection.buttons["demo.cancel"].isHittable)
+        XCTAssertFalse(afterRejection.buttons["demo.start"].isHittable)
+        afterRejection.buttons["demo.history.close"].tap()
+        XCTAssertFalse(afterRejection.staticTexts["demo.task.id"].exists)
     }
 
     func testPairingExplainsWhichInputNeedsCorrection() {
