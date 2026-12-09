@@ -1088,11 +1088,15 @@ private struct RecentDemoReceiptsView: View {
         NavigationView {
             List {
                 Text(targetName).accessibilityIdentifier("demo.history.target")
-                Menu("切换回执目标") {
+                HStack(spacing: 12) {
                     Button("Windows") { changeTarget("windows") }
+                        .disabled(target == "windows")
+                        .accessibilityIdentifier("demo.history.target.windows")
                     Button("Linux（模拟 SSH）") { changeTarget("linux") }
+                        .disabled(target == "linux")
+                        .accessibilityIdentifier("demo.history.target.linux")
                 }
-                .accessibilityIdentifier("demo.history.target.menu")
+                .buttonStyle(.bordered)
                 if let selected {
                     Text("任务编号：\(selected.id)").accessibilityIdentifier("demo.history.id")
                     Button("返回最近回执") {
