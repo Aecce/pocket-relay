@@ -199,6 +199,16 @@ final class SecureTaskDemoTests: XCTestCase {
         }
     }
 
+    func testPairingExplainsClosedBridgePort() throws {
+        try XCTSkipIf(TaskDemoFixture.fingerprint.isEmpty, "Requires the disposable localhost demo fixture.")
+        // The hosted runner has no service on privileged TCP port 1.
+        let app = launch(pin: TaskDemoFixture.fingerprint, reset: true, port: "1")
+        app.buttons["demo.pair"].tap()
+        waitForText(app, "端口拒绝连接，请确认 Windows 桥接已启动且端口正确")
+        XCTAssertTrue(app.buttons["demo.pair"].exists)
+        XCTAssertFalse(app.buttons["demo.start"].exists)
+    }
+
     private func selectTarget(_ app: XCUIApplication, _ label: String) {
         let picker = app.buttons["demo.target"]
         XCTAssertTrue(picker.waitForExistence(timeout: 12))
