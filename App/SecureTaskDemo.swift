@@ -107,7 +107,9 @@ private struct DemoReply: Decodable {
     var kind: String?
 }
 
-private enum DemoNetworkError: Error { case connection, response, timedOut, fingerprintMismatch }
+private enum DemoNetworkError: Error {
+    case connection, refused, response, timedOut, replyTimedOut, fingerprintMismatch
+}
 
 // TLS verification runs off the main actor. Carry only the observed mismatch,
 // not any certificate details, across to the connection's completion paths.
@@ -165,7 +167,8 @@ private final class DemoConnection {
             timer = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 6_000_000_000)
                 guard !Task.isCancelled else { return }
-                self?.finishConnectionFailure(defaultError: .timedOut)
+                guard let self else { return }
+                self.finishConnectionFailure(defaultError: self.sent ? .replyTimedOut : .timedOut)
             }
             connection.stateUpdateHandler = { [weak self] state in
                 Task { @MainActor in self?.onState(state, request: request) }
@@ -184,7 +187,11 @@ private final class DemoConnection {
                     else { self?.finish(.failure(DemoNetworkError.connection)) }
                 }
             })
-        case .failed, .cancelled:
+        case .waiting(.posix(.ECONNREFUSED)), .failed(.posix(.ECONNREFUSED)):
+            if !sent { finishConnectionFailure(defaultError: .refused) }
+        case .failed:
+            if !sent { finishConnectionFailure(defaultError: .connection) }
+        case .cancelled:
             if !sent { finishConnectionFailure(defaultError: .connection) }
             // When already sent, let the pending receive handle data then EOF.
         default: break
@@ -640,6 +647,12 @@ struct SecureTaskDemoView: View {
                 bridgeCheckStatus = "桥接证书指纹不匹配，已拒绝连接"
             } catch DemoNetworkError.response {
                 bridgeCheckStatus = "未收到有效的桥接回复"
+            } catch DemoNetworkError.refused {
+                bridgeCheckStatus = "端口拒绝连接，请确认 Windows 桥接已启动且端口正确"
+            } catch DemoNetworkError.timedOut {
+                bridgeCheckStatus = "建立连接超时，请检查 Wi-Fi、地址和防火墙"
+            } catch DemoNetworkError.replyTimedOut {
+                bridgeCheckStatus = "加密连接已建立，但桥接回复超时；可重新检查"
             } catch {
                 bridgeCheckStatus = "未能连接桥接，请检查 Wi-Fi、地址和端口"
             }
@@ -805,6 +818,14 @@ struct SecureTaskDemoView: View {
                 status = "已配对"
             } catch DemoNetworkError.fingerprintMismatch {
                 status = "证书指纹不匹配，连接已拒绝。请在 Windows 上核对桥接显示的指纹"
+            } catch DemoNetworkError.refused {
+                status = "端口拒绝连接，请确认 Windows 桥接已启动且端口正确"
+            } catch DemoNetworkError.timedOut {
+                status = "建立连接超时，请检查 Wi-Fi、地址和防火墙"
+            } catch DemoNetworkError.replyTimedOut {
+                status = "配对回复超时，未确认结果；请在 Windows 核对配对状态"
+            } catch DemoNetworkError.response {
+                status = "未收到有效的配对回复；请在 Windows 核对配对状态"
             } catch {
                 status = "无法建立加密连接，请核对 Win 地址和指纹"
             }
