@@ -209,6 +209,37 @@ final class SecureTaskDemoTests: XCTestCase {
         XCTAssertFalse(app.buttons["demo.start"].exists)
     }
 
+    func testPairingWaitsPastOldDeadlineThenReadsReply() throws {
+        try XCTSkipIf(TaskDemoFixture.code.isEmpty, "Requires the disposable localhost demo fixture.")
+        let invalid = String(TaskDemoFixture.code.dropLast()) + (TaskDemoFixture.code.last == "0" ? "1" : "0")
+        let app = launch(pin: TaskDemoFixture.fingerprint, reset: true, code: invalid,
+                         localAccessTest: "late-ready")
+        app.buttons["demo.pair"].tap()
+        waitForText(app, "配对码错误、过期或已使用", timeout: 25)
+        XCTAssertFalse(app.buttons["demo.pair.cancel_wait"].exists)
+        XCTAssertFalse(app.buttons["demo.start"].exists)
+    }
+
+    func testPairingPermissionWaitExpiresWithoutPairing() throws {
+        try XCTSkipIf(TaskDemoFixture.code.isEmpty, "Requires the disposable localhost demo fixture.")
+        let app = launch(pin: TaskDemoFixture.fingerprint, reset: true, localAccessTest: "timeout")
+        app.buttons["demo.pair"].tap()
+        waitForText(app, "局域网权限不可用，请在设置中允许 Pocket Relay 访问局域网后重试")
+        XCTAssertFalse(app.buttons["demo.pair.cancel_wait"].exists)
+        XCTAssertTrue(app.buttons["demo.pair"].exists)
+    }
+
+    func testPairingPermissionWaitCanBeCancelledBeforeSend() throws {
+        try XCTSkipIf(TaskDemoFixture.code.isEmpty, "Requires the disposable localhost demo fixture.")
+        let app = launch(pin: TaskDemoFixture.fingerprint, reset: true, localAccessTest: "stay")
+        app.buttons["demo.pair"].tap()
+        let cancel = app.buttons["demo.pair.cancel_wait"]
+        XCTAssertTrue(cancel.waitForExistence(timeout: 12))
+        cancel.tap()
+        waitForText(app, "已取消等待，未发送配对请求")
+        XCTAssertFalse(app.buttons["demo.start"].exists)
+    }
+
     private func selectTarget(_ app: XCUIApplication, _ label: String) {
         let picker = app.buttons["demo.target"]
         XCTAssertTrue(picker.waitForExistence(timeout: 12))
@@ -219,14 +250,16 @@ final class SecureTaskDemoTests: XCTestCase {
     }
 
     private func launch(pin: String, reset: Bool = false, host: String = "127.0.0.1",
-                        port: String = "48082", code: String = TaskDemoFixture.code) -> XCUIApplication {
+                        port: String = "48082", code: String = TaskDemoFixture.code,
+                        localAccessTest: String = "") -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments = ["--secure-demo-test-loopback"] + (reset ? ["--secure-demo-test-reset"] : [])
         app.launchEnvironment = [
             "POCKET_DEMO_HOST": host,
             "POCKET_DEMO_PORT": port,
             "POCKET_DEMO_FINGERPRINT": pin,
-            "POCKET_DEMO_CODE": code
+            "POCKET_DEMO_CODE": code,
+            "POCKET_DEMO_LOCAL_ACCESS_TEST": localAccessTest
         ]
         app.launch()
         app.buttons["taskDemo.open"].tap()
