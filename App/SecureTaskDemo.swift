@@ -108,7 +108,7 @@ private struct DemoReply: Decodable {
 }
 
 private enum DemoNetworkError: Error {
-    case connection, refused, response, timedOut, replyTimedOut, fingerprintMismatch
+    case connection, refused, response, timedOut, replyTimedOut, fingerprintMismatch, localAccessUnavailable
 }
 
 // TLS verification runs off the main actor. Carry only the observed mismatch,
@@ -137,6 +137,10 @@ private final class DemoConnection {
     private var timer: Task<Void, Never>?
     private var received = Data()
     private var sent = false
+    private var waitingForLocalAccess = false
+    private var onLocalAccessWait: (() -> Void)?
+    private var onSend: (() -> Void)?
+    private var cancelledBeforeSend = false
     private let pinObservation: DemoPinObservation
 
     init(_ endpoint: DemoEndpoint) {
@@ -158,29 +162,66 @@ private final class DemoConnection {
                                   using: NWParameters(tls: tls, tcp: NWProtocolTCP.Options()))
     }
 
-    func call(_ payload: DemoPayload) async throws -> DemoReply {
+    func call(_ payload: DemoPayload, onLocalAccessWait: (() -> Void)? = nil,
+              onSend: (() -> Void)? = nil, localAccessTest: String? = nil) async throws -> DemoReply {
+        guard !cancelledBeforeSend else { throw CancellationError() }
         var encoded = try JSONEncoder().encode(payload)
         encoded.append(10)
         let request = encoded
         return try await withCheckedThrowingContinuation { continuation in
             self.continuation = continuation
-            timer = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 6_000_000_000)
-                guard !Task.isCancelled else { return }
-                guard let self else { return }
-                self.finishConnectionFailure(defaultError: self.sent ? .replyTimedOut : .timedOut)
-            }
+            self.onLocalAccessWait = onLocalAccessWait
+            self.onSend = onSend
+            setDeadline(.timedOut)
             connection.stateUpdateHandler = { [weak self] state in
                 Task { @MainActor in self?.onState(state, request: request) }
             }
+            #if DEBUG && targetEnvironment(simulator)
+            if let localAccessTest, ["late-ready", "timeout", "stay"].contains(localAccessTest) {
+                waitForLocalAccess(timeout: localAccessTest == "timeout" ? 1_000_000_000 : 20_000_000_000)
+                if localAccessTest == "late-ready" {
+                    Task { [weak self] in
+                        try? await Task.sleep(nanoseconds: 7_500_000_000)
+                        guard let self, self.continuation != nil else { return }
+                        self.connection.start(queue: .main)
+                    }
+                }
+                return
+            }
+            #endif
             connection.start(queue: .main)
         }
     }
 
+    private func setDeadline(_ reason: DemoNetworkError, nanoseconds: UInt64 = 6_000_000_000) {
+        timer?.cancel()
+        timer = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: nanoseconds)
+            guard !Task.isCancelled else { return }
+            self?.finishConnectionFailure(defaultError: reason)
+        }
+    }
+
+    private func waitForLocalAccess(timeout: UInt64 = 20_000_000_000) {
+        guard !sent, !waitingForLocalAccess, let onLocalAccessWait else { return }
+        waitingForLocalAccess = true
+        setDeadline(.localAccessUnavailable, nanoseconds: timeout)
+        onLocalAccessWait()
+    }
+
+    func cancelBeforeSend() {
+        guard !sent else { return }
+        cancelledBeforeSend = true
+        finish(.failure(CancellationError()))
+    }
+
     private func onState(_ state: NWConnection.State, request: Data) {
+        guard continuation != nil else { return }
         switch state {
         case .ready where !sent:
             sent = true
+            setDeadline(.replyTimedOut)
+            onSend?()
             connection.send(content: request, completion: .contentProcessed { [weak self] error in
                 Task { @MainActor in
                     if error == nil { self?.receive() }
@@ -189,6 +230,10 @@ private final class DemoConnection {
             })
         case .waiting(.posix(.ECONNREFUSED)), .failed(.posix(.ECONNREFUSED)):
             if !sent { finishConnectionFailure(defaultError: .refused) }
+        case .waiting:
+            if case .localNetworkDenied? = connection.currentPath?.unsatisfiedReason {
+                waitForLocalAccess()
+            }
         case .failed:
             if !sent { finishConnectionFailure(defaultError: .connection) }
         case .cancelled:
@@ -230,6 +275,8 @@ private final class DemoConnection {
         timer?.cancel()
         timer = nil
         connection.stateUpdateHandler = nil
+        onLocalAccessWait = nil
+        onSend = nil
         connection.cancel()
         continuation.resume(with: result)
     }
@@ -321,6 +368,8 @@ struct SecureTaskDemoView: View {
     @State private var codexSessionIDs: [String]?
     @State private var codexListMessage: String?
     @State private var bridgeCheckStatus: String?
+    @State private var pairingConnection: DemoConnection?
+    @State private var waitingForPairingAccess = false
     @State private var showRecentReceipts = false
 
     private var terminal: Bool {
@@ -421,7 +470,13 @@ struct SecureTaskDemoView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding()
             .disabled(busy)
+            if waitingForPairingAccess {
+                Button("取消等待局域网权限") { pairingConnection?.cancelBeforeSend() }
+                    .accessibilityIdentifier("demo.pair.cancel_wait")
+                    .padding(.horizontal)
+            }
         }
+        .onDisappear { pairingConnection?.cancelBeforeSend() }
         .navigationTitle("加密任务演示")
         .sheet(isPresented: $showRecentReceipts) {
             if let endpoint, let token {
@@ -776,6 +831,7 @@ struct SecureTaskDemoView: View {
     }
 
     private func pair() {
+        guard !busy else { return }
         let target: DemoEndpoint
         do {
             target = try DemoEndpoint(host: host, port: port, fingerprint: fingerprint,
@@ -792,11 +848,30 @@ struct SecureTaskDemoView: View {
             status = "请输入 32 位配对码"
             return
         }
+        let operation = DemoConnection(target)
+        pairingConnection = operation
+        var localAccessTest: String?
+        #if DEBUG && targetEnvironment(simulator)
+        if demoLoopback {
+            localAccessTest = ProcessInfo.processInfo.environment["POCKET_DEMO_LOCAL_ACCESS_TEST"]
+        }
+        #endif
         busy = true
         Task {
-            defer { busy = false }
+            defer {
+                busy = false
+                waitingForPairingAccess = false
+                pairingConnection = nil
+            }
             do {
-                let reply = try await DemoConnection(target).call(.init(action: "pair", code: code))
+                let reply = try await operation.call(.init(action: "pair", code: code),
+                                                     onLocalAccessWait: {
+                    waitingForPairingAccess = true
+                    status = "等待局域网权限。若看到系统提示，请点允许"
+                }, onSend: {
+                    if waitingForPairingAccess { status = "加密连接已建立，等待配对回复…" }
+                    waitingForPairingAccess = false
+                }, localAccessTest: localAccessTest)
                 if reply.error == "pair_rejected", reply.token == nil {
                     status = "配对码错误、过期或已使用"
                     return
@@ -818,6 +893,10 @@ struct SecureTaskDemoView: View {
                 status = "已配对"
             } catch DemoNetworkError.fingerprintMismatch {
                 status = "证书指纹不匹配，连接已拒绝。请在 Windows 上核对桥接显示的指纹"
+            } catch is CancellationError {
+                status = "已取消等待，未发送配对请求"
+            } catch DemoNetworkError.localAccessUnavailable {
+                status = "局域网权限不可用，请在设置中允许 Pocket Relay 访问局域网后重试"
             } catch DemoNetworkError.refused {
                 status = "端口拒绝连接，请确认 Windows 桥接已启动且端口正确"
             } catch DemoNetworkError.timedOut {
