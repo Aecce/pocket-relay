@@ -95,12 +95,26 @@ private struct DemoReceipt: Decodable, Identifiable {
     }
 }
 
+private struct DemoSessionExample: Decodable {
+    let id: String
+    let kind: String
+
+    var title: String? {
+        switch kind {
+        case "checksum_sample": return "内置样本校验"
+        case "simulated_progress": return "模拟任务进度"
+        default: return nil
+        }
+    }
+}
+
 private struct DemoReply: Decodable {
     var error: String?
     var token: String?
     var id: String?
     var events: [DemoEvent]?
     var session_ids: [String]?
+    var session_example: DemoSessionExample?
     var bridge_protocol: Int?
     var receipts: [DemoReceipt]?
     var target: String?
@@ -364,6 +378,8 @@ struct SecureTaskDemoView: View {
     @State private var status = "尚未配对"
     @State private var copiedChecksum = false
     @State private var sessionExamples: [String]?
+    @State private var sessionExampleDetail: DemoSessionExample?
+    @State private var sessionExampleMessage: String?
     @State private var sessionError = false
     @State private var codexSessionIDs: [String]?
     @State private var codexListMessage: String?
@@ -655,7 +671,7 @@ struct SecureTaskDemoView: View {
         bridgeCheckStatus = nil
         codexSessionIDs = nil
         codexListMessage = nil
-        sessionExamples = nil
+        clearSessionExamples()
         sessionError = false
         do { try SavedDemoSession.remove(account: storageAccount) }
         catch {
@@ -724,9 +740,27 @@ struct SecureTaskDemoView: View {
                     .accessibilityIdentifier("demo.sessions.empty")
             }
             ForEach(sessionExamples, id: \.self) { entry in
-                Text(entry).font(.system(.caption, design: .monospaced))
+                Button { readSessionExampleDetail(entry) } label: {
+                    Text(entry).font(.system(.caption, design: .monospaced))
+                }
+                .accessibilityIdentifier("demo.sessions.row.\(entry)")
             }
-            Button("收起测试会话") { self.sessionExamples = nil }
+            if let example = sessionExampleDetail, let title = example.title {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("会话详情（模拟数据 · 只读）")
+                        .accessibilityIdentifier("demo.sessions.detail.heading")
+                    Text(title).accessibilityIdentifier("demo.sessions.detail.title")
+                    Text("编号：\(example.id)")
+                        .accessibilityIdentifier("demo.sessions.detail.id")
+                    Button("关闭详情") { sessionExampleDetail = nil }
+                        .accessibilityIdentifier("demo.sessions.detail.close")
+                }
+            }
+            if let sessionExampleMessage {
+                Text(sessionExampleMessage).foregroundColor(.secondary)
+                    .accessibilityIdentifier("demo.sessions.detail.message")
+            }
+            Button("收起测试会话", action: clearSessionExamples)
                 .accessibilityIdentifier("demo.sessions.close")
         } else {
             Button("查看 Windows 测试会话", action: readSessionExamples)
@@ -782,7 +816,7 @@ struct SecureTaskDemoView: View {
                 case nil:
                     guard reply.token == nil, reply.id == nil, reply.events == nil,
                           reply.target == nil, reply.receipts == nil, reply.kind == nil,
-                          reply.bridge_protocol == nil, let ids = reply.session_ids,
+                          reply.bridge_protocol == nil, reply.session_example == nil, let ids = reply.session_ids,
                           Self.validSessionIDs(ids) else {
                         codexListMessage = "桥接返回了无效的 Codex 列表"
                         return
@@ -810,6 +844,46 @@ struct SecureTaskDemoView: View {
         }
     }
 
+    private func clearSessionExamples() {
+        sessionExamples = nil
+        sessionExampleDetail = nil
+        sessionExampleMessage = nil
+    }
+
+    private func readSessionExampleDetail(_ id: String) {
+        guard !busy, let endpoint, let token, sessionExamples?.contains(id) == true else { return }
+        sessionExampleDetail = nil
+        sessionExampleMessage = nil
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                let reply = try await DemoConnection(endpoint).call(
+                    .init(action: "session_example_detail", token: token, id: id)
+                )
+                switch reply.error {
+                case "not_paired": sessionExampleMessage = "本机配对已失效"
+                case "invalid_request": sessionExampleMessage = "当前桥接版本不支持会话示例详情"
+                case "unknown_session_example": sessionExampleMessage = "没有该会话示例的详情"
+                case nil:
+                    guard let example = reply.session_example, example.id == id, example.title != nil,
+                          reply.token == nil, reply.id == nil, reply.events == nil,
+                          reply.session_ids == nil, reply.bridge_protocol == nil,
+                          reply.receipts == nil, reply.target == nil, reply.kind == nil else {
+                        sessionExampleMessage = "桥接返回了无效的会话示例详情"
+                        return
+                    }
+                    sessionExampleDetail = example
+                default: sessionExampleMessage = "未能读取会话示例详情"
+                }
+            } catch DemoNetworkError.fingerprintMismatch {
+                sessionExampleMessage = "桥接证书指纹不匹配，已拒绝连接"
+            } catch {
+                sessionExampleMessage = "未能连接桥接读取会话示例详情"
+            }
+        }
+    }
+
     private func readSessionExamples() {
         guard !busy, let endpoint, let token else { return }
         sessionError = false
@@ -818,7 +892,8 @@ struct SecureTaskDemoView: View {
             defer { busy = false }
             do {
                 let reply = try await DemoConnection(endpoint).call(.init(action: "session_examples", token: token))
-                guard reply.error == nil, reply.token == nil, let entries = reply.session_ids,
+                guard reply.error == nil, reply.token == nil, reply.session_example == nil,
+                      let entries = reply.session_ids,
                       Self.validSessionIDs(entries) else {
                     sessionError = true
                     return
