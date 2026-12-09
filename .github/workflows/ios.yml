@@ -16,6 +16,28 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m unittest discover -s bridge -v
+      - name: Package and check Windows bridge
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force dist | Out-Null
+          git archive --format=zip --output=dist/PocketRelay-Windows-bridge.zip HEAD README.md LICENSE bridge/pocket_relay.py bridge/task_demo.py bridge/codex_session_probe.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Expand-Archive -LiteralPath dist/PocketRelay-Windows-bridge.zip -DestinationPath bridge-package-test
+          Push-Location bridge-package-test
+          try {
+            python bridge/pocket_relay.py --help
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            python bridge/task_demo.py --help
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PocketRelay-Windows-bridge
+          path: dist/PocketRelay-Windows-bridge.zip
+          if-no-files-found: error
   ios:
     runs-on: macos-26
     timeout-minutes: 25
