@@ -171,10 +171,14 @@ final class SecureTaskDemoTests: XCTestCase {
         XCTAssertEqual(afterRejection.staticTexts["demo.history.id"].label, originalTask)
         XCTAssertFalse(afterRejection.buttons["demo.cancel"].isHittable)
         XCTAssertFalse(afterRejection.buttons["demo.start"].isHittable)
-        let historyTarget = afterRejection.buttons["demo.history.target.menu"]
-        historyTarget.tap()
-        afterRejection.buttons["Windows"].tap()
+        let windowsHistory = afterRejection.buttons["demo.history.target.windows"]
+        let linuxHistory = afterRejection.buttons["demo.history.target.linux"]
+        XCTAssertTrue(windowsHistory.waitForExistence(timeout: 12))
+        XCTAssertFalse(linuxHistory.isEnabled)
+        windowsHistory.tap()
         waitForText(afterRejection, "Windows", element: "demo.history.target")
+        XCTAssertFalse(windowsHistory.isEnabled)
+        XCTAssertTrue(linuxHistory.isEnabled)
         let anyReceipt = afterRejection.buttons.matching(
             NSPredicate(format: "identifier BEGINSWITH %@", "demo.history.row.")
         ).firstMatch
