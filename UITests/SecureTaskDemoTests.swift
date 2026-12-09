@@ -160,7 +160,8 @@ final class SecureTaskDemoTests: XCTestCase {
         selectTarget(afterRejection, "Linux（模拟 SSH）")
         afterRejection.buttons["demo.history.open"].tap()
         let originalID = String(originalTask.dropFirst("任务编号：".count))
-        let historyRow = afterRejection.buttons["demo.history.row.\(originalID)"]
+        let originalHistoryIdentifier = "demo.history.row.\(originalID)"
+        let historyRow = afterRejection.buttons[originalHistoryIdentifier]
         XCTAssertTrue(historyRow.waitForExistence(timeout: 15))
         XCTAssertEqual(afterRejection.staticTexts["demo.history.target"].label, "Linux（模拟 SSH）")
         historyRow.tap()
@@ -170,8 +171,26 @@ final class SecureTaskDemoTests: XCTestCase {
         XCTAssertEqual(afterRejection.staticTexts["demo.history.id"].label, originalTask)
         XCTAssertFalse(afterRejection.buttons["demo.cancel"].isHittable)
         XCTAssertFalse(afterRejection.buttons["demo.start"].isHittable)
+        let historyTarget = afterRejection.buttons["demo.history.target.menu"]
+        historyTarget.tap()
+        afterRejection.buttons["Windows"].tap()
+        waitForText(afterRejection, "Windows", element: "demo.history.target")
+        let anyReceipt = afterRejection.buttons.matching(
+            NSPredicate(format: "identifier BEGINSWITH %@", "demo.history.row.")
+        ).firstMatch
+        XCTAssertTrue(anyReceipt.waitForExistence(timeout: 15))
+        XCTAssertNotEqual(anyReceipt.identifier, originalHistoryIdentifier)
+        XCTAssertFalse(historyRow.exists, "Windows history must not show the Linux receipt")
+        XCTAssertFalse(historyComplete.exists, "Switching target must clear the prior detail")
+        XCTAssertFalse(afterRejection.staticTexts["demo.history.id"].exists)
         afterRejection.buttons["demo.history.close"].tap()
         XCTAssertFalse(afterRejection.staticTexts["demo.task.id"].exists)
+        XCTAssertFalse(afterRejection.buttons["demo.checksum"].exists,
+                       "Browsing another target must not change the main task target")
+        afterRejection.buttons["demo.history.open"].tap()
+        waitForText(afterRejection, "Linux（模拟 SSH）", element: "demo.history.target")
+        XCTAssertTrue(historyRow.waitForExistence(timeout: 15))
+        afterRejection.buttons["demo.history.close"].tap()
     }
 
     func testPairingExplainsWhichInputNeedsCorrection() {
