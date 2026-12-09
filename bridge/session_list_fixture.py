@@ -113,7 +113,7 @@ def provider(mode):
     rows = [{"id": sid, "cwd": cwd, "name": "Synthetic title",
              "preview": "Synthetic private prompt", "path": str(workspace / "private.jsonl")}
             for sid in (("codex_fixture_a", "codex_fixture_b") if mode == "codex-rows"
-                        else ("thr_a", "550e8400-e29b-41d4-a716-446655440000"))]
+                        else ("fixture-session-001", "550e8400-e29b-41d4-a716-446655440000"))]
     reply(2, {"data": [] if mode == "empty" else rows, "nextCursor": "not-exported"})
 
 

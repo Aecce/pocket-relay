@@ -191,6 +191,25 @@ class ProtocolTest(unittest.TestCase):
                          {"session_ids": ["fixture-session-001", "fixture-session-002"]})
         self.assertEqual(self.demo.db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0], 0)
 
+    def test_session_example_detail_is_authenticated_read_only_and_fixed(self):
+        request = {"action": "session_example_detail", "id": "fixture-session-001"}
+        self.assertEqual(self.demo.handle(request), {"error": "not_paired"})
+        token = self.pair()
+        self.assertEqual(self.demo.handle(dict(request, token="0" * 64)), {"error": "not_paired"})
+        request["token"] = token
+        changes = self.demo.db.total_changes
+        with patch.object(self.demo, "read_examples", side_effect=AssertionError("list provider called")), \
+             patch.object(self.demo, "read_codex_sessions", side_effect=AssertionError("Codex provider called")):
+            self.assertEqual(self.demo.handle(request),
+                             {"session_example": {"id": request["id"], "kind": "checksum_sample"}})
+            self.assertEqual(self.demo.handle(dict(request, id="fixture-session-002")),
+                             {"session_example": {"id": "fixture-session-002", "kind": "simulated_progress"}})
+            for unknown in ("private-codex-id", ["fixture-session-001"], None):
+                self.assertEqual(self.demo.handle(dict(request, id=unknown)),
+                                 {"error": "unknown_session_example"})
+            self.assertEqual(self.demo.handle(dict(request, path="not-a-field")), {"error": "invalid_request"})
+        self.assertEqual(self.demo.db.total_changes, changes)
+
     def test_session_examples_do_not_accept_remote_parameters(self):
         request = {"action": "session_examples", "token": self.pair()}
         for key, value in {"target": "linux", "path": "other", "cursor": "next",
@@ -483,9 +502,13 @@ class TLSSubprocessTest(unittest.TestCase):
         self.assertEqual(call(dict(request, cursor="private")), {"error": "invalid_request"})
         self.assertEqual(call(request), {"session_ids": []})
         self.assertEqual(call(request), {
-            "session_ids": ["thr_a", "550e8400-e29b-41d4-a716-446655440000"]
+            "session_ids": ["fixture-session-001", "550e8400-e29b-41d4-a716-446655440000"]
         })
         self.assertEqual(call(request), {"error": "session_list_unavailable"})
+        detail = {"action": "session_example_detail", "id": "fixture-session-001"}
+        self.assertEqual(call(detail), {"error": "not_paired"})
+        self.assertEqual(call(dict(detail, token=token)),
+                         {"session_example": {"id": detail["id"], "kind": "checksum_sample"}})
 
     @unittest.skipUnless(shutil.which("openssl"), "OpenSSL not installed")
     def test_headless_codex_list_default_disabled(self):

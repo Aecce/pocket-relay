@@ -30,7 +30,11 @@ RECENT_RECEIPT_LIMIT = 10
 HEX = re.compile(r"[0-9a-f]+")
 FIXTURE = b"Pocket Relay sample v1\n" * 4096
 # Synthetic, public test values. Never query Codex or read local history here.
-SESSION_EXAMPLES = ("fixture-session-001", "fixture-session-002")
+SESSION_EXAMPLE_DETAILS = {
+    "fixture-session-001": "checksum_sample",
+    "fixture-session-002": "simulated_progress",
+}
+SESSION_EXAMPLES = tuple(SESSION_EXAMPLE_DETAILS)
 
 
 def checksum_sample():
@@ -144,6 +148,11 @@ class Demo:
             except ProbeError:
                 return {"error": "session_list_unavailable"}
             return {"session_ids": entries}
+        if action == "session_example_detail" and keys == {"action", "token", "id"}:
+            session_id = payload["id"]
+            if not isinstance(session_id, str) or session_id not in SESSION_EXAMPLE_DETAILS:
+                return {"error": "unknown_session_example"}
+            return {"session_example": {"id": session_id, "kind": SESSION_EXAMPLE_DETAILS[session_id]}}
         if action == "start" and START_KEYS <= keys <= START_KEYS | {"target", "kind"}:
             task = payload.get("id")
             target = payload.get("target", "windows")
