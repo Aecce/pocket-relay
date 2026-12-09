@@ -9,6 +9,8 @@
 | 两台设备能否在同一 Wi-Fi 互通 | Wi-Fi 直连 | 48081，明文探测，不输入凭据 |
 | 配对、模拟任务、断线后补进度 | 加密任务演示 | 48082，先核对指纹再配对 |
 
+Windows 可在同一条 GitHub Actions 运行的 Artifacts 中下载 `PocketRelay-Windows-bridge`，iOS 包是 `PocketRelay-unsigned`。Windows 工件里面还有一层 ZIP，解压到看到 `bridge` 目录后，在那里打开 PowerShell。它只包含桥接脚本、说明和许可证，不含 Python、OpenSSL、证书或本地任务状态；也不是安装程序。首次测试要取同一次运行产出的两份文件。
+
 首次试机建议先跑 48081，把网络权限或防火墙问题和配对问题分开。直连探测通过后可停掉它，再单独启动 48082；加密演示不依赖 48081。
 
 ## 试一下 Wi-Fi 直连
@@ -49,6 +51,8 @@ App 可选择 Windows 或 Linux（模拟 SSH），两者都只推进内置模拟
 
 0.7.0 在「Windows」目标下增加「计算内置样本 SHA-256」。桥接端实际计算内置的 94,208 字节固定内存样本并回传校验值；不会读设备上的文件。任务编号同时绑定目标和任务类型。使用状态目录时，已提交的校验结果可在客户端或桥接重启后查回；未落盘的结果会标为中断，不会自动重算。Linux 目标仍只模拟。
 
+「最近任务回执」可在 Windows 与 Linux（模拟 SSH）之间切换查看。浏览不会改变主页面的新任务目标。配对后也可点开固定模拟会话看类型和编号，不会出现真实会话正文。
+
 ### 同 Wi-Fi 真机验收（待实测）
 
 1. 在同一可信 Wi-Fi 完成配对。若直连探测成功但配对失败，确认 App 用的是 **48082**、两端来自同一提交，并从 Windows 桥接窗口核对指纹与本轮配对码。
@@ -62,7 +66,7 @@ App 可选择 Windows 或 Linux（模拟 SSH），两者都只推进内置模拟
 
 - GitHub Actions 的 `iOS prototype` 工作流生成 `PocketRelay-unsigned.ipa` 和模拟器测试结果。IPA 未签名，不保证设备可直接安装；目前未在 iOS 15.2 的 iPod 真机上验证。
 - Windows 桥接测试：`py -3 -m unittest discover -s bridge -v`。Linux/macOS 可将 `py -3` 改为 `python3`。
-- [已验证的代码基线 `3293d27`](https://github.com/Aecce/pocket-relay/actions/runs/47806425121)：Windows 桥接 34/34、iPhone 17 Pro 模拟器（iOS 26.4.1）9/9。日志记录一次提交、一次强制断线、一次以原编号恢复模拟 Linux 任务；恢复后保留原目标且不重复显示进度。也验证了 Windows 样本校验。模拟器走回环网络，不等于真机 Wi-Fi、实际 SSH 或 Codex 验证。
+- [已验证的代码基线 `c4934be`](https://github.com/Aecce/pocket-relay/actions/runs/48243852025)：Windows 桥接 45 项通过、5 项跳过；iOS 模拟器 13/13。模拟断线后恢复同一任务，没有重复提交；取消回执丢失后也查回原任务。模拟器走回环网络，不等于真机 Wi-Fi、实际 SSH 或 Codex 验证。
 - 有 Mac 时可使用 Xcode 26.6 和 XcodeGen：先运行 `xcodegen generate`，再打开 `PocketRelay.xcodeproj`。
 
 欢迎 fork 或提交 PR。请勿提交账号、令牌、私有主机地址或工作日志。
@@ -81,4 +85,7 @@ A row outside the selected workspace fails closed instead of being shown.
 
 The separate, manually invoked `bridge/codex_session_probe.py` is a local-only
 app-server adapter. It currently reads at most the first 10 session IDs for
-one explicitly chosen workspace. The normal bridge never runs this adapter or launches Codex.
+one explicitly chosen workspace. The standard LAN startup above leaves this
+capability disabled. The bridge's separate, explicitly configured operator
+mode can enable the same ID-only list; it does not expose titles, previews,
+paths, or any command to start or resume a Codex session.
