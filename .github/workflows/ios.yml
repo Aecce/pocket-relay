@@ -48,7 +48,7 @@ jobs:
           python3 -u bridge/pocket_relay.py > dist/probe.log 2>&1 &
           bridge_pid=$!
           demo_pid=""
-          trap 'kill "$bridge_pid" 2>/dev/null || true; if [ -n "$demo_pid" ]; then kill "$demo_pid" 2>/dev/null || true; fi; if [ -n "${recovery_audit:-}" ]; then rm -f "$recovery_audit"; fi' EXIT
+          trap 'kill "$bridge_pid" 2>/dev/null || true; if [ -n "$demo_pid" ]; then kill "$demo_pid" 2>/dev/null || true; fi; if [ -n "${demo_log:-}" ]; then rm -f "$demo_log"; fi; if [ -n "${recovery_audit:-}" ]; then rm -f "$recovery_audit"; fi' EXIT
           for i in {1..30}; do
             grep -q '^READY 127.0.0.1:48081$' dist/probe.log && break
             sleep 0.2
@@ -70,7 +70,6 @@ jobs:
           import pathlib, re, sys
           path = pathlib.Path(sys.argv[1])
           data = path.read_text()
-          path.unlink()
           pin = re.search(r"(?m)^FINGERPRINT ([0-9a-f]{64})$", data)
           code = re.search(r"(?m)^PAIR ([0-9a-f]{32})$", data)
           if not pin or not code or "READY 127.0.0.1:48082" not in data:
@@ -80,7 +79,11 @@ jobs:
               '"; static let code = "' + code[1] + '" }\n'
           )
           PYTEST
-          xcodebuild -project PocketRelay.xcodeproj -scheme PocketRelay -destination "id=$id" -parallel-testing-enabled NO -resultBundlePath dist/UITests.xcresult test
+          test_status=0
+          xcodebuild -project PocketRelay.xcodeproj -scheme PocketRelay -destination "id=$id" -parallel-testing-enabled NO -resultBundlePath dist/UITests.xcresult test || test_status=$?
+          # Startup lines include disposable pairing material. Print only fixture outcomes.
+          grep -E '^FIXTURE_PREVIEW (examples|codex) (empty|rows|codex-rows|out-of-scope) (rows=[0-9]+|error=[A-Za-z -]+)$' "$demo_log" || true
+          if [ "$test_status" -ne 0 ]; then exit "$test_status"; fi
           python3 - "$recovery_audit" <<'PYAUDIT'
           import pathlib, sys, uuid
           events = [line.split() for line in pathlib.Path(sys.argv[1]).read_text().splitlines()]
