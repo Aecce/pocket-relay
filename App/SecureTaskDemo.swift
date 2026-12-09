@@ -1068,7 +1068,7 @@ struct SecureTaskDemoView: View {
 private struct RecentDemoReceiptsView: View {
     let endpoint: DemoEndpoint
     let token: String
-    let target: String
+    @State private var target: String
     @Environment(\.dismiss) private var dismiss
     @State private var rows: [DemoReceipt]?
     @State private var selected: DemoReceipt?
@@ -1076,12 +1076,23 @@ private struct RecentDemoReceiptsView: View {
     @State private var message: String?
     @State private var revision = 0
 
+    init(endpoint: DemoEndpoint, token: String, target: String) {
+        self.endpoint = endpoint
+        self.token = token
+        _target = State(initialValue: target)
+    }
+
     private var targetName: String { target == "windows" ? "Windows" : "Linux（模拟 SSH）" }
 
     var body: some View {
         NavigationView {
             List {
                 Text(targetName).accessibilityIdentifier("demo.history.target")
+                Menu("切换回执目标") {
+                    Button("Windows") { changeTarget("windows") }
+                    Button("Linux（模拟 SSH）") { changeTarget("linux") }
+                }
+                .accessibilityIdentifier("demo.history.target.menu")
                 if let selected {
                     Text("任务编号：\(selected.id)").accessibilityIdentifier("demo.history.id")
                     Button("返回最近回执") {
@@ -1128,6 +1139,13 @@ private struct RecentDemoReceiptsView: View {
         .navigationViewStyle(.stack)
     }
 
+    private func changeTarget(_ next: String) {
+        guard next != target else { return }
+        target = next
+        rows = nil
+        selectedRow(nil)
+    }
+
     private func selectedRow(_ row: DemoReceipt?) {
         selected = row
         events = []
@@ -1138,28 +1156,29 @@ private struct RecentDemoReceiptsView: View {
     private func fetch() async {
         let row = selected
         let requestRevision = revision
+        let requestTarget = target
         message = "正在读取…"
         if row == nil { rows = nil } else { events = [] }
         let payload = row.map {
-            DemoPayload(action: "events", token: token, id: $0.id, after: 0, target: target)
-        } ?? DemoPayload(action: "recent_receipts", token: token, target: target)
+            DemoPayload(action: "events", token: token, id: $0.id, after: 0, target: requestTarget)
+        } ?? DemoPayload(action: "recent_receipts", token: token, target: requestTarget)
         do {
             let reply = try await DemoConnection(endpoint).call(payload)
-            guard !Task.isCancelled, revision == requestRevision else { return }
+            guard !Task.isCancelled, revision == requestRevision, target == requestTarget else { return }
             if reply.error == "not_paired" {
                 message = "本机配对已失效"
             } else if reply.error == "invalid_request", row == nil {
                 message = "当前桥接不支持最近回执"
             } else if reply.error == "unknown_task", row != nil {
                 message = "该任务回执已不可用"
-            } else if reply.error == nil, reply.target == target, reply.token == nil {
+            } else if reply.error == nil, reply.target == requestTarget, reply.token == nil, reply.session_example == nil {
                 if let row, reply.id == row.id, reply.receipts == nil,
                    let received = reply.events, validEvents(received, kind: row.kind) {
                     events = received
                     message = nil
                 } else if row == nil, reply.id == nil, reply.events == nil, let received = reply.receipts,
                           received.count <= 10, Set(received.map(\.id)).count == received.count,
-                          received.allSatisfy({ $0.isValid(for: target) }) {
+                          received.allSatisfy({ $0.isValid(for: requestTarget) }) {
                     rows = received
                     message = nil
                 } else {
@@ -1169,10 +1188,10 @@ private struct RecentDemoReceiptsView: View {
                 message = "桥接未确认任务或目标"
             }
         } catch DemoNetworkError.fingerprintMismatch {
-            guard !Task.isCancelled, revision == requestRevision else { return }
+            guard !Task.isCancelled, revision == requestRevision, target == requestTarget else { return }
             message = "桥接证书指纹不匹配，已拒绝连接"
         } catch {
-            guard !Task.isCancelled, revision == requestRevision else { return }
+            guard !Task.isCancelled, revision == requestRevision, target == requestTarget else { return }
             message = "未能读取回执，可刷新重试"
         }
     }
