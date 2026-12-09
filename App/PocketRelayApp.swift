@@ -151,12 +151,20 @@ struct ConnectionCheckView: View {
     init() {
         var store: UserDefaults? = nil
         #if DEBUG && targetEnvironment(simulator)
+        var prefillTarget = false
         if let id = ProcessInfo.processInfo.environment["POCKET_RELAY_UI_TEST_STORE"],
            UUID(uuidString: id) != nil {
             store = UserDefaults(suiteName: "io.github.aecce.pocketrelay.test." + id)
+            prefillTarget = store != nil && ProcessInfo.processInfo.arguments.contains("--ui-test-prefill-saved-target")
         }
         #endif
         _profileData = AppStorage(wrappedValue: Data(), "savedTargets.v1", store: store)
+        #if DEBUG && targetEnvironment(simulator)
+        if prefillTarget {
+            _host = State(initialValue: "192.168.50.42")
+            _profileName = State(initialValue: "Test PC")
+        }
+        #endif
     }
 
     private var profiles: [SavedTarget] {
