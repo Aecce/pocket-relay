@@ -24,18 +24,19 @@ final class ConnectionTests: XCTestCase {
     func testSavedTargetSurvivesRestartAndCanBeDeleted() {
         let app = XCUIApplication()
         app.launchEnvironment["POCKET_RELAY_UI_TEST_STORE"] = UUID().uuidString
+        // This test covers save/load/delete through the UI, not the simulator keyboard.
+        app.launchArguments = ["--ui-test-prefill-saved-target"]
         app.launch()
         let host = app.textFields["connection.host"]
-        host.tap()
-        host.typeText("192.168.50.42")
-        let name = app.textFields["targets.name"]
-        name.tap()
-        name.typeText("Test PC\n")
+        XCTAssertEqual(host.value as? String, "192.168.50.42")
+        XCTAssertEqual(app.textFields["targets.name"].value as? String, "Test PC")
         app.buttons["targets.save"].tap()
         XCTAssertEqual(app.staticTexts["targets.feedback"].label, "已保存")
 
         app.terminate()
+        app.launchArguments = []
         app.launch()
+        XCTAssertNotEqual(host.value as? String, "192.168.50.42", "Relaunch must not prefill the fixture")
         app.buttons["targets.menu"].tap()
         app.buttons["Test PC"].tap()
         XCTAssertEqual(host.value as? String, "192.168.50.42")
