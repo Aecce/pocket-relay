@@ -7,7 +7,7 @@ import sys
 import tempfile
 import uuid
 
-from codex_session_probe import _probe
+from codex_session_probe import ProbeError, _probe
 from task_demo import Demo, make_certificate, serve
 
 
@@ -134,13 +134,21 @@ def main():
         codex_modes = chain(("empty", "codex-rows"), repeat("out-of-scope"))
         script = Path(__file__).resolve()
 
+        def read_synthetic(kind, mode):
+            try:
+                rows = _probe([sys.executable, str(script), "--provider", mode], workspace, timeout=2)
+            except ProbeError as error:
+                # Do not log child output, workspace paths, IDs, or pairing values.
+                print(f"FIXTURE_PREVIEW {kind} {mode} error={error}", flush=True)
+                raise
+            print(f"FIXTURE_PREVIEW {kind} {mode} rows={len(rows)}", flush=True)
+            return rows
+
         def read_examples():
-            return _probe([sys.executable, str(script), "--provider", next(modes)],
-                          workspace, timeout=2)
+            return read_synthetic("examples", next(modes))
 
         def read_codex_fixture():
-            return _probe([sys.executable, str(script), "--provider", next(codex_modes)],
-                          workspace, timeout=2)
+            return read_synthetic("codex", next(codex_modes))
 
         cert, key = make_certificate(folder, "openssl")
         demo = (RecoveryFixture(args.recovery_audit, read_examples, read_codex_fixture) if args.recovery_audit
