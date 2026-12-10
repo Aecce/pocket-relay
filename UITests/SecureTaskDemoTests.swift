@@ -187,11 +187,24 @@ final class SecureTaskDemoTests: XCTestCase {
         XCTAssertFalse(historyRow.exists, "Windows history must not show the Linux receipt")
         XCTAssertFalse(historyComplete.exists, "Switching target must clear the prior detail")
         XCTAssertFalse(afterRejection.staticTexts["demo.history.id"].exists)
-        afterRejection.buttons["demo.history.close"].tap()
+        let closeHistory = afterRejection.buttons["demo.history.close"]
+        let openHistory = afterRejection.buttons["demo.history.open"]
+        closeHistory.tap()
+        // Existence alone does not mean the dismissed sheet no longer intercepts taps.
+        let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"),
+                                                  object: closeHistory)
+        guard XCTWaiter.wait(for: [dismissed], timeout: 15) == .completed else {
+            return XCTFail("History sheet did not dismiss")
+        }
+        let canReopen = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"),
+                                                   object: openHistory)
+        guard XCTWaiter.wait(for: [canReopen], timeout: 15) == .completed else {
+            return XCTFail("History button is not tappable after dismissal")
+        }
         XCTAssertFalse(afterRejection.staticTexts["demo.task.id"].exists)
         XCTAssertFalse(afterRejection.buttons["demo.checksum"].exists,
                        "Browsing another target must not change the main task target")
-        afterRejection.buttons["demo.history.open"].tap()
+        openHistory.tap()
         waitForText(afterRejection, "Linux（模拟 SSH）", element: "demo.history.target")
         XCTAssertTrue(historyRow.waitForExistence(timeout: 15))
         afterRejection.buttons["demo.history.close"].tap()
