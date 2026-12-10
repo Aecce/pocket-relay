@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import os
 import shutil
 import socket
 import sqlite3
@@ -413,9 +414,9 @@ class ProtocolTest(unittest.TestCase):
 
 
 class TLSSubprocessTest(unittest.TestCase):
-    def launch(self, *args, script=BRIDGE):
+    def launch(self, *args, script=BRIDGE, cwd=None):
         p = subprocess.Popen([sys.executable, script, "--port", "0", *args],
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                             cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.addCleanup(self.stop, p)
         lines = [p.stdout.readline().strip() for _ in range(3)]
         self.assertTrue(lines[0].startswith("READY 127.0.0.1:"), lines)
@@ -478,19 +479,30 @@ class TLSSubprocessTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("openssl"), "OpenSSL not installed")
     def test_checksum_result_survives_tls_bridge_restart(self):
+        launch_options = {}
+        packaged_root = os.environ.get("POCKET_RELAY_PACKAGED_ROOT")
+        if packaged_root is not None:
+            root = Path(packaged_root).resolve(strict=True)
+            script = (root / "bridge" / "task_demo.py").resolve(strict=True)
+            self.assertTrue(script.is_file() and script.is_relative_to(root))
+            self.assertNotEqual(script, Path(BRIDGE).resolve())
+            self.assertFalse((root / "bridge" / "test_task_demo.py").exists())
+            launch_options = {"script": str(script), "cwd": root}
         directory = self.enterContext(tempfile.TemporaryDirectory())
-        p, call, pin, code = self.launch("--state-dir", directory)
+        p, call, pin, code = self.launch("--state-dir", directory, **launch_options)
         token = call({"action": "pair", "code": code})["token"]
         task = str(uuid.uuid4())
         start = {"action": "start", "token": token, "id": task, "target": "windows", "kind": "checksum"}
         self.assertEqual(call(start)["kind"], "checksum")
         # The app has not polled yet. The result is already committed to disk.
         self.stop(p)
-        _, call, next_pin, _ = self.launch("--state-dir", directory)
+        _, call, next_pin, code = self.launch("--state-dir", directory, **launch_options)
         self.assertEqual(next_pin, pin)
-        read = {"action": "events", "token": token, "id": task, "after": 2}
-        self.assertEqual(call(read, expected=pin)["events"],
-                         [{"seq": 3, "stage": "checksum_complete", "result": CHECKSUM}])
+        self.assertEqual(code, "retained")
+        read = {"action": "events", "token": token, "id": task, "target": "windows", "after": 2}
+        self.assertEqual(call(read, expected=pin), {"id": task, "target": "windows", "events": [
+            {"seq": 3, "stage": "checksum_complete", "result": CHECKSUM}
+        ]})
         self.assertEqual(call(dict(read, after=3))["events"], [])
 
     @unittest.skipUnless(shutil.which("openssl"), "OpenSSL not installed")
