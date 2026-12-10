@@ -603,7 +603,8 @@ class TLSSubprocessTest(unittest.TestCase):
         self.assertEqual(call(dict(request, cursor="private")), {"error": "invalid_request"})
         self.assertEqual(call(request), {"session_ids": []})
         self.assertEqual(call(request), {
-            "session_ids": ["fixture-session-001", "550e8400-e29b-41d4-a716-446655440000"]
+            "session_ids": ["fixture-session-001", "550e8400-e29b-41d4-a716-446655440000",
+                            "fixture-session-002"]
         })
         self.assertEqual(call(request), {"error": "session_list_unavailable"})
         detail = {"action": "session_example_detail", "id": "fixture-session-001"}
@@ -697,6 +698,40 @@ class TLSSubprocessTest(unittest.TestCase):
             self.assertEqual(call(dict(read, after=3))["events"], [])
             self.assertEqual(audit.read_text().splitlines(),
                              [f"start {task}", f"drop {task}", f"resume {task}"])
+
+    @unittest.skipUnless(shutil.which("openssl"), "OpenSSL not installed")
+    def test_simulator_fixture_loses_submit_reply_and_recovers_same_receipt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            audit = Path(directory) / "example-audit.txt"
+            _, call, _, code = self.launch("--recovery-audit", str(audit), script=SESSION_FIXTURE)
+            token = call({"action": "pair", "code": code})["token"]
+            listing = {"action": "session_examples", "token": token}
+            self.assertEqual(call(listing), {"session_ids": []})
+            session = "fixture-session-002"
+            self.assertIn(session, call(listing)["session_ids"])
+            self.assertEqual(call(listing), {"error": "session_list_unavailable"})
+            self.assertIn(session, call(listing)["session_ids"])
+            self.assertEqual(call(listing), {"error": "session_list_unavailable"})
+            request_id = str(uuid.uuid4())
+            options = {"token": token, "id": request_id, "session_id": session}
+            read = dict(options, action="session_example_receipt")
+            self.assertEqual(call(read), {"error": "unknown_example_receipt"})
+            self.assertFalse(audit.exists())
+            with self.assertRaises(json.JSONDecodeError):
+                call(dict(options, action="session_example_start"))
+            receipt = call(read)["session_example_receipt"]
+            self.assertEqual(receipt["id"], request_id)
+            self.assertEqual(receipt["session_id"], session)
+            self.assertEqual(receipt["state"], "acknowledged")
+            self.assertEqual(str(uuid.UUID(receipt["simulated_turn_id"])),
+                             receipt["simulated_turn_id"])
+            self.assertEqual(call(read), {"session_example_receipt": receipt})
+            # A replay of the same ID is normally idempotent. The CI fixture
+            # nevertheless rejects its subsequent read so a UI replay is visible.
+            with self.assertRaises(json.JSONDecodeError):
+                call(dict(options, action="session_example_start"))
+            self.assertEqual(call(read), {"error": "synthetic_duplicate_or_mismatched_example_dispatch"})
+            self.assertFalse(audit.exists(), "Example actions must not change the legacy audit")
 
     @unittest.skipUnless(shutil.which("openssl"), "OpenSSL not installed")
     def test_encrypted_reconnect_and_certificate_mismatch(self):

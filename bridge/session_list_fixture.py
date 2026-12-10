@@ -20,8 +20,15 @@ class RecoveryFixture(Demo):
         self.task = None
         self.cancel_task = None
         self.audit = audit
+        self.example_start_ids = []
+        self.example_dispatch_ids = []
         self.read_codex_fixture = read_codex_fixture
-        super().__init__(clock=lambda: self.now, read_examples=read_examples)
+        super().__init__(clock=lambda: self.now, read_examples=read_examples,
+                         dispatch_example=self.run_example)
+
+    def run_example(self, session, request_id):
+        self.example_dispatch_ids.append(request_id)
+        return str(uuid.uuid4())
 
     def record(self, action, task):
         # The audit is test-owned and contains only known action labels and synthetic UUIDs.
@@ -43,6 +50,16 @@ class RecoveryFixture(Demo):
         if "error" in reply or not isinstance(payload, dict):
             return reply
         action, task = payload.get("action"), payload.get("id")
+        if action == "session_example_start":
+            self.example_start_ids.append(task)
+            # Lose the app's reply only after the bridge has recorded the synthetic turn.
+            raise ConnectionAbortedError("synthetic example acknowledgement lost")
+        if action == "session_example_receipt":
+            # A recovered receipt is the UI test's proof of exactly one confirmed
+            # start and one stand-in invocation, including across reconnect.
+            # Keep the existing legacy task/cancel audit file unchanged.
+            if self.example_start_ids != [task] or self.example_dispatch_ids != [task]:
+                return {"error": "synthetic_duplicate_or_mismatched_example_dispatch"}
         if action == "start" and payload.get("kind", "demo") == "demo":
             if self.phase == "recovered" and task != self.task and reply.get("target") == "windows":
                 self.cancel_task = task if self.cancel_task is None else self.cancel_task
@@ -113,7 +130,8 @@ def provider(mode):
     rows = [{"id": sid, "cwd": cwd, "name": "Synthetic title",
              "preview": "Synthetic private prompt", "path": str(workspace / "private.jsonl")}
             for sid in (("codex_fixture_a", "codex_fixture_b") if mode == "codex-rows"
-                        else ("fixture-session-001", "550e8400-e29b-41d4-a716-446655440000"))]
+                        else ("fixture-session-001", "550e8400-e29b-41d4-a716-446655440000",
+                              "fixture-session-002"))]
     reply(2, {"data": [] if mode == "empty" else rows, "nextCursor": "not-exported"})
 
 
@@ -130,7 +148,9 @@ def main():
         folder = Path(directory).resolve()
         workspace = folder / "workspace"
         workspace.mkdir()
-        modes = chain(("empty", "rows"), repeat("out-of-scope"))
+        base_modes = ("empty", "rows", "out-of-scope")
+        modes = chain(base_modes + (("rows",) if args.recovery_audit else ()),
+                      repeat("out-of-scope"))
         codex_modes = chain(("empty", "codex-rows"), repeat("out-of-scope"))
         script = Path(__file__).resolve()
 
