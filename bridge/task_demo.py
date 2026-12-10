@@ -35,6 +35,20 @@ SESSION_EXAMPLE_DETAILS = {
     "fixture-session-002": "simulated_progress",
 }
 SESSION_EXAMPLES = tuple(SESSION_EXAMPLE_DETAILS)
+DISPATCH_EXAMPLE = "fixture-session-002"
+DISPATCH_LIMIT = 32
+
+
+def canonical_id(value):
+    try:
+        return isinstance(value, str) and len(value) == 36 and str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def simulate_dispatch(_session, _request_id):
+    """Return a local stand-in acknowledgement; no Codex, process, or network."""
+    return str(uuid.uuid4())
 
 
 def checksum_sample():
@@ -67,10 +81,11 @@ def exclusive_directory(directory):
 
 class Demo:
     def __init__(self, clock=time.monotonic, db_path=":memory:", re_pair=False, *,
-                 read_examples=None, read_codex_sessions=None):
+                 read_examples=None, read_codex_sessions=None, dispatch_example=simulate_dispatch):
         # The examples and explicitly enabled real provider are separate routes.
         self.read_examples = read_examples
         self.read_codex_sessions = read_codex_sessions
+        self.dispatch_example = dispatch_example
         self.clock = clock
         self.code = secrets.token_hex(16)
         self.expires = clock() + 600
@@ -82,6 +97,10 @@ class Demo:
             CREATE TABLE IF NOT EXISTS tasks (
                 id TEXT PRIMARY KEY, target TEXT NOT NULL, boot TEXT NOT NULL,
                 started REAL NOT NULL, progress INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE TABLE IF NOT EXISTS example_dispatches (
+                id TEXT PRIMARY KEY, owner_digest TEXT NOT NULL,
+                session_id TEXT NOT NULL, simulated_turn_id TEXT
             );
         """)
         with self.db:
@@ -153,6 +172,11 @@ class Demo:
             if not isinstance(session_id, str) or session_id not in SESSION_EXAMPLE_DETAILS:
                 return {"error": "unknown_session_example"}
             return {"session_example": {"id": session_id, "kind": SESSION_EXAMPLE_DETAILS[session_id]}}
+        if action in ("session_example_start", "session_example_receipt"):
+            if keys != {"action", "token", "id", "session_id"}:
+                return {"error": "invalid_request"}
+            return self.example_receipt(payload["id"], payload["session_id"],
+                                        start=action == "session_example_start")
         if action == "start" and START_KEYS <= keys <= START_KEYS | {"target", "kind"}:
             task = payload.get("id")
             target = payload.get("target", "windows")
@@ -227,6 +251,47 @@ class Demo:
                     stages.append("interrupted")
             return self.event_reply(task, after, stages, target=requested_target)
         return {"error": "invalid_request"}
+
+    def example_receipt(self, request_id, session_id, *, start):
+        if not canonical_id(request_id):
+            return {"error": "invalid_id"}
+        if session_id != DISPATCH_EXAMPLE:
+            return {"error": "unknown_session_example"}
+        # Own this receipt by pairing. Reserve the ID durably before dispatch,
+        # so replays after a lost phone reply or uncertain provider never send again.
+        row = self.db.execute(
+            "SELECT owner_digest, session_id, simulated_turn_id FROM example_dispatches WHERE id = ?",
+            (request_id,)
+        ).fetchone()
+        if row:
+            if row[:2] != (self.token_digest, session_id):
+                return {"error": "unknown_example_receipt"}
+            turn_id = row[2]
+        elif not start:
+            return {"error": "unknown_example_receipt"}
+        else:
+            if self.db.execute("SELECT count(*) FROM example_dispatches").fetchone()[0] >= DISPATCH_LIMIT:
+                return {"error": "example_dispatch_limit"}
+            with self.db:
+                self.db.execute(
+                    "INSERT INTO example_dispatches (id, owner_digest, session_id) VALUES (?, ?, ?)",
+                    (request_id, self.token_digest, session_id)
+                )
+            try:
+                turn_id = self.dispatch_example(session_id, request_id)
+            except (OSError, RuntimeError):
+                turn_id = None
+            if canonical_id(turn_id):
+                with self.db:
+                    self.db.execute("UPDATE example_dispatches SET simulated_turn_id = ? WHERE id = ?",
+                                    (turn_id, request_id))
+            else:
+                turn_id = None
+        receipt = {"id": request_id, "session_id": session_id,
+                   "state": "acknowledged" if turn_id else "awaiting_confirmation"}
+        if turn_id:
+            receipt["simulated_turn_id"] = turn_id
+        return {"session_example_receipt": receipt}
 
     def demo_progress(self, started, progress):
         elapsed = self.clock() - started

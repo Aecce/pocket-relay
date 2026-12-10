@@ -413,6 +413,76 @@ class ProtocolTest(unittest.TestCase):
                 demo.db.close()
 
 
+class ExampleDispatchTest(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.db = Path(directory) / "example.sqlite3"
+        self.task = str(uuid.uuid4())
+        self.turn = str(uuid.uuid4())
+        self.session = "fixture-session-002"
+        self.sent = []
+
+    def connect(self, provider, **kwargs):
+        demo = Demo(db_path=self.db, dispatch_example=provider, **kwargs)
+        self.addCleanup(demo.db.close)
+        return demo
+
+    def send(self, session, task):
+        self.sent.append((session, task))
+        return self.turn
+
+    def request(self, action, token, **extra):
+        return dict(action=action, token=token, id=self.task, session_id=self.session) | extra
+
+    def test_lost_phone_reply_recovers_known_turn_without_dispatching_again(self):
+        first = self.connect(self.send)
+        token = first.handle({"action": "pair", "code": first.code})["token"]
+        start = self.request("session_example_start", token)
+        first.handle(start)  # Discard reply, as if the client disconnected.
+        restarted = self.connect(self.send)
+        known = {"session_example_receipt": {"id": self.task, "session_id": self.session,
+                 "state": "acknowledged", "simulated_turn_id": self.turn}}
+        self.assertEqual(restarted.handle(self.request("session_example_receipt", token)), known)
+        self.assertEqual(restarted.handle(start), known)
+        self.assertEqual(self.sent, [(self.session, self.task)])
+
+    def test_lost_provider_ack_stays_pending_and_never_replays(self):
+        def lost_ack(session, task):
+            self.send(session, task)
+            raise TimeoutError("simulated provider accepted, but acknowledgement was lost")
+
+        first = self.connect(lost_ack)
+        token = first.handle({"action": "pair", "code": first.code})["token"]
+        start = self.request("session_example_start", token)
+        pending = {"session_example_receipt": {"id": self.task, "session_id": self.session,
+                   "state": "awaiting_confirmation"}}
+        self.assertEqual(first.handle(start), pending)
+        restarted = self.connect(self.send)
+        self.assertEqual(restarted.handle(self.request("session_example_receipt", token)), pending)
+        self.assertEqual(restarted.handle(start), pending)
+        self.assertEqual(self.sent, [(self.session, self.task)])
+
+    def test_scoped_receipt_cannot_be_adopted_after_repair_and_extra_inputs_rejected(self):
+        first = self.connect(self.send)
+        token = first.handle({"action": "pair", "code": first.code})["token"]
+        start = self.request("session_example_start", token)
+        self.assertEqual(first.handle(dict(start, token="")), {"error": "not_paired"})
+        self.assertEqual(first.handle(dict(start, prompt="not allowed")), {"error": "invalid_request"})
+        self.assertEqual(first.handle(dict(start, session_id="not-a-fixture")),
+                         {"error": "unknown_session_example"})
+        self.assertEqual(first.handle(self.request("session_example_receipt", token)),
+                         {"error": "unknown_example_receipt"})
+        self.assertEqual(self.sent, [])
+        first.handle(start)
+        second = self.connect(self.send, re_pair=True)
+        new_token = second.handle({"action": "pair", "code": second.code})["token"]
+        self.assertEqual(second.handle(start), {"error": "not_paired"})
+        self.assertEqual(second.handle(dict(start, token=new_token)), {"error": "unknown_example_receipt"})
+        self.assertEqual(second.handle(self.request("session_example_receipt", new_token)),
+                         {"error": "unknown_example_receipt"})
+        self.assertEqual(self.sent, [(self.session, self.task)])
+
+
 class TLSSubprocessTest(unittest.TestCase):
     def launch(self, *args, script=BRIDGE, cwd=None):
         p = subprocess.Popen([sys.executable, script, "--port", "0", *args],
@@ -504,6 +574,25 @@ class TLSSubprocessTest(unittest.TestCase):
             {"seq": 3, "stage": "checksum_complete", "result": CHECKSUM}
         ]})
         self.assertEqual(call(dict(read, after=3))["events"], [])
+
+    @unittest.skipUnless(shutil.which("openssl"), "OpenSSL not installed")
+    def test_example_dispatch_wire_receipt_survives_bridge_restart(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        p, call, pin, code = self.launch("--state-dir", directory)
+        session = "fixture-session-002"
+        start = {"action": "session_example_start", "id": str(uuid.uuid4()), "session_id": session}
+        self.assertEqual(call(start), {"error": "not_paired"})
+        start["token"] = call({"action": "pair", "code": code})["token"]
+        first = call(start)
+        receipt = first["session_example_receipt"]
+        self.assertEqual((receipt["id"], receipt["session_id"], receipt["state"]),
+                         (start["id"], session, "acknowledged"))
+        self.assertEqual(str(uuid.UUID(receipt["simulated_turn_id"])), receipt["simulated_turn_id"])
+        self.stop(p)
+        _, call, next_pin, retained = self.launch("--state-dir", directory)
+        self.assertEqual((next_pin, retained), (pin, "retained"))
+        self.assertEqual(call(dict(start, action="session_example_receipt"), expected=pin), first)
+        self.assertEqual(call(start, expected=pin), first)
 
     @unittest.skipUnless(shutil.which("openssl"), "OpenSSL not installed")
     def test_paired_list_accepts_empty_and_ids_only(self):
