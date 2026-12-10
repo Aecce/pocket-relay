@@ -50,6 +50,7 @@ private struct DemoPayload: Encodable {
     var after: Int? = nil
     var target: String? = nil
     var kind: String? = nil
+    var session_id: String? = nil
 }
 
 private struct DemoChecksum: Decodable {
@@ -108,6 +109,27 @@ private struct DemoSessionExample: Decodable {
     }
 }
 
+private struct DemoExampleDispatchReceipt: Decodable {
+    let id: String
+    let session_id: String
+    let state: String
+    let simulated_turn_id: String?
+
+    func label(for requestID: String) -> String? {
+        guard id == requestID, session_id == "fixture-session-002" else { return nil }
+        switch state {
+        case "acknowledged":
+            guard let turn = simulated_turn_id,
+                  UUID(uuidString: turn)?.uuidString.lowercased() == turn else { return nil }
+            return "模拟任务已接收"
+        case "awaiting_confirmation":
+            return simulated_turn_id == nil ? "模拟任务待确认，未重发" : nil
+        default:
+            return nil
+        }
+    }
+}
+
 private struct DemoReply: Decodable {
     var error: String?
     var token: String?
@@ -115,6 +137,7 @@ private struct DemoReply: Decodable {
     var events: [DemoEvent]?
     var session_ids: [String]?
     var session_example: DemoSessionExample?
+    var session_example_receipt: DemoExampleDispatchReceipt?
     var bridge_protocol: Int?
     var receipts: [DemoReceipt]?
     var target: String?
@@ -304,6 +327,7 @@ private struct SavedDemoSession: Codable {
     let taskID: String?
     let target: String
     let kind: String?
+    let exampleRequestID: String?
 
     struct KeychainError: Error {
         let status: OSStatus
@@ -380,6 +404,9 @@ struct SecureTaskDemoView: View {
     @State private var sessionExamples: [String]?
     @State private var sessionExampleDetail: DemoSessionExample?
     @State private var sessionExampleMessage: String?
+    @State private var exampleRequestID: String?
+    @State private var exampleDispatchMessage: String?
+    @State private var confirmExampleDispatch = false
     @State private var sessionError = false
     @State private var codexSessionIDs: [String]?
     @State private var codexListMessage: String?
@@ -409,7 +436,7 @@ struct SecureTaskDemoView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                Text("支持内置模拟任务、样本校验和只读会话编号。不会提交 Codex 指令、运行用户命令或连接 SSH。")
+                Text("支持内置模拟任务、样本校验和只读会话编号。不会提交真实 Codex 指令、运行用户命令或连接 SSH。")
                     .foregroundColor(.secondary)
                 Text(status).accessibilityIdentifier("demo.status")
                 if let cancellationNotice {
@@ -428,6 +455,7 @@ struct SecureTaskDemoView: View {
                 } else {
                     bridgeCheckSection
                     sessionExamplesSection
+                    exampleDispatchSection
                     codexSessionListSection
                     Picker("模拟目标", selection: $executionTarget) {
                         Text("Windows").tag("windows")
@@ -611,7 +639,8 @@ struct SecureTaskDemoView: View {
                   ["windows", "linux"].contains(saved.target),
                   ["demo", "checksum"].contains(saved.kind ?? "demo"),
                   saved.kind != "checksum" || saved.target == "windows",
-                  saved.taskID.map({ UUID(uuidString: $0)?.uuidString.lowercased() == $0 }) ?? true else {
+                  saved.taskID.map({ UUID(uuidString: $0)?.uuidString.lowercased() == $0 }) ?? true,
+                  saved.exampleRequestID.map({ UUID(uuidString: $0)?.uuidString.lowercased() == $0 }) ?? true else {
                 status = "本地配对记录无效，未建立连接"
                 return
             }
@@ -632,14 +661,18 @@ struct SecureTaskDemoView: View {
                 status = "已配对"
             }
             storageAvailable = true
+            exampleRequestID = saved.exampleRequestID
+            if let id = exampleRequestID { fetchExampleDispatch(id: id, start: false) }
         } catch {
             status = "无法读取本机记录，未连接桥接"
         }
     }
 
-    private func save(token: String, id: String?, destination: String, kind: String? = nil) throws {
+    private func save(token: String, id: String?, destination: String, kind: String? = nil,
+                      exampleID: String? = nil) throws {
         try SavedDemoSession(host: host, port: port, fingerprint: fingerprint,
-                             token: token, taskID: id, target: destination, kind: kind)
+                             token: token, taskID: id, target: destination, kind: kind,
+                             exampleRequestID: exampleID ?? exampleRequestID)
             .save(account: storageAccount)
     }
 
@@ -679,6 +712,8 @@ struct SecureTaskDemoView: View {
             return
         }
         clearTask()
+        exampleRequestID = nil
+        exampleDispatchMessage = nil
         endpoint = nil
         token = nil
         pairingCode = ""
@@ -752,6 +787,17 @@ struct SecureTaskDemoView: View {
                     Text(title).accessibilityIdentifier("demo.sessions.detail.title")
                     Text("编号：\(example.id)")
                         .accessibilityIdentifier("demo.sessions.detail.id")
+                    if example.id == "fixture-session-002" && example.kind == "simulated_progress" &&
+                       exampleRequestID == nil {
+                        Button("提交内置模拟任务") { confirmExampleDispatch = true }
+                            .accessibilityIdentifier("demo.example.dispatch")
+                            .confirmationDialog("提交内置模拟任务？", isPresented: $confirmExampleDispatch,
+                                                titleVisibility: .visible) {
+                                Button("确认提交内置模拟任务", action: startExampleDispatch)
+                            } message: {
+                                Text("仅向已配对的桥接提交固定示例，不会运行真实 Codex。")
+                            }
+                    }
                     Button("关闭详情") { sessionExampleDetail = nil }
                         .accessibilityIdentifier("demo.sessions.detail.close")
                 }
@@ -880,6 +926,66 @@ struct SecureTaskDemoView: View {
                 sessionExampleMessage = "桥接证书指纹不匹配，已拒绝连接"
             } catch {
                 sessionExampleMessage = "未能连接桥接读取会话示例详情"
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var exampleDispatchSection: some View {
+        if let id = exampleRequestID {
+            Text("模拟提交编号：\(id)").font(.caption)
+                .accessibilityIdentifier("demo.example.request.id")
+            Button("读取原模拟任务回执") { fetchExampleDispatch(id: id, start: false) }
+                .accessibilityIdentifier("demo.example.receipt.read")
+        }
+        if let exampleDispatchMessage {
+            Text(exampleDispatchMessage).foregroundColor(.secondary)
+                .accessibilityIdentifier("demo.example.receipt.status")
+        }
+    }
+
+    private func startExampleDispatch() {
+        guard !busy, exampleRequestID == nil, endpoint != nil, let token,
+              sessionExampleDetail?.id == "fixture-session-002",
+              sessionExampleDetail?.kind == "simulated_progress" else { return }
+        let id = UUID().uuidString.lowercased()
+        do {
+            try save(token: token, id: targetLocked ? taskID : nil, destination: executionTarget,
+                     kind: targetLocked ? taskKind : nil, exampleID: id)
+        } catch {
+            exampleDispatchMessage = "未能保存模拟提交编号，本次没有提交"
+            return
+        }
+        exampleRequestID = id
+        fetchExampleDispatch(id: id, start: true)
+    }
+
+    private func fetchExampleDispatch(id: String, start: Bool) {
+        guard !busy, exampleRequestID == id, let endpoint, let token else { return }
+        busy = true
+        exampleDispatchMessage = start ? "正在提交内置模拟任务…" : "正在读取原模拟任务回执…"
+        Task {
+            defer { busy = false }
+            do {
+                let reply = try await DemoConnection(endpoint).call(.init(
+                    action: start ? "session_example_start" : "session_example_receipt",
+                    token: token, id: id, session_id: "fixture-session-002"
+                ))
+                guard exampleRequestID == id, self.token == token else { return }
+                switch reply.error {
+                case "not_paired": exampleDispatchMessage = "本机配对已失效，未重发"
+                case "invalid_request": exampleDispatchMessage = "桥接版本不支持内置模拟提交"
+                case "unknown_example_receipt": exampleDispatchMessage = "未找到原模拟任务回执，未重发"
+                case "example_dispatch_limit": exampleDispatchMessage = "桥接的模拟回执已满，未启动任务"
+                case nil:
+                    exampleDispatchMessage = reply.session_example_receipt?.label(for: id)
+                        ?? "模拟任务回执无效，未重发"
+                default: exampleDispatchMessage = "未能确认原模拟任务，未重发"
+                }
+            } catch DemoNetworkError.fingerprintMismatch {
+                exampleDispatchMessage = "桥接证书指纹不匹配，已拒绝连接"
+            } catch {
+                exampleDispatchMessage = "模拟任务待确认，未重发"
             }
         }
     }
