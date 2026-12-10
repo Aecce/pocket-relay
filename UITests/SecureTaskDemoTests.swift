@@ -207,7 +207,46 @@ final class SecureTaskDemoTests: XCTestCase {
         openHistory.tap()
         waitForText(afterRejection, "Linux（模拟 SSH）", element: "demo.history.target")
         XCTAssertTrue(historyRow.waitForExistence(timeout: 15))
-        afterRejection.buttons["demo.history.close"].tap()
+        let finalHistoryClose = afterRejection.buttons["demo.history.close"]
+        finalHistoryClose.tap()
+        let historyGone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"),
+                                                     object: finalHistoryClose)
+        guard XCTWaiter.wait(for: [historyGone], timeout: 15) == .completed else {
+            return XCTFail("History sheet did not dismiss before the example dispatch test")
+        }
+
+        let list = afterRejection.buttons["demo.sessions.open"]
+        for _ in 0..<3 where !list.isHittable { afterRejection.scrollViews.firstMatch.swipeDown() }
+        XCTAssertTrue(list.isHittable)
+        list.tap()
+        let example = afterRejection.buttons["demo.sessions.row.fixture-session-002"]
+        XCTAssertTrue(example.waitForExistence(timeout: 15))
+        example.tap()
+        waitForText(afterRejection, "模拟任务进度", element: "demo.sessions.detail.title")
+        let request = afterRejection.staticTexts["demo.example.request.id"]
+        XCTAssertFalse(request.exists, "Selecting an example must not start it")
+        let dispatch = afterRejection.buttons["demo.example.dispatch"]
+        XCTAssertTrue(dispatch.waitForExistence(timeout: 12))
+        dispatch.tap()
+        let confirm = afterRejection.buttons["确认提交内置模拟任务"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 12))
+        XCTAssertFalse(request.exists, "Opening confirmation must not start the task")
+        confirm.tap()
+        waitForText(afterRejection, "模拟任务待确认，未重发", timeout: 20,
+                    element: "demo.example.receipt.status")
+        XCTAssertTrue(request.exists)
+        let savedRequest = request.label
+        XCTAssertTrue(savedRequest.hasPrefix("模拟提交编号："))
+        let submittedID = String(savedRequest.dropFirst("模拟提交编号：".count))
+        XCTAssertEqual(UUID(uuidString: submittedID)?.uuidString.lowercased(), submittedID)
+        afterRejection.terminate()
+
+        let recoveredExample = launch(pin: TaskDemoFixture.fingerprint)
+        waitForText(recoveredExample, "模拟任务已接收", timeout: 20,
+                    element: "demo.example.receipt.status")
+        XCTAssertEqual(recoveredExample.staticTexts["demo.example.request.id"].label, savedRequest)
+        XCTAssertTrue(recoveredExample.buttons["demo.example.receipt.read"].exists)
+        XCTAssertFalse(recoveredExample.buttons["demo.example.dispatch"].exists)
     }
 
     func testPairingExplainsWhichInputNeedsCorrection() {
