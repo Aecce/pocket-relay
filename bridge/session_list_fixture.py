@@ -22,6 +22,7 @@ class RecoveryFixture(Demo):
         self.audit = audit
         self.example_start_ids = []
         self.example_dispatch_ids = []
+        self.example_receipt_reads = 0
         self.read_codex_fixture = read_codex_fixture
         super().__init__(clock=lambda: self.now, read_examples=read_examples,
                          dispatch_example=self.run_example)
@@ -54,12 +55,22 @@ class RecoveryFixture(Demo):
             self.example_start_ids.append(task)
             # Lose the app's reply only after the bridge has recorded the synthetic turn.
             raise ConnectionAbortedError("synthetic example acknowledgement lost")
-        if action == "session_example_receipt":
+        if action in ("session_example_receipt", "session_example_output"):
             # A recovered receipt is the UI test's proof of exactly one confirmed
             # start and one stand-in invocation, including across reconnect.
             # Keep the existing legacy task/cancel audit file unchanged.
             if self.example_start_ids != [task] or self.example_dispatch_ids != [task]:
                 return {"error": "synthetic_duplicate_or_mismatched_example_dispatch"}
+            if action == "session_example_receipt":
+                self.example_receipt_reads += 1
+                if self.example_receipt_reads == 2:
+                    # Deterministic test-only transition for the same turn.
+                    # The output route itself remains read-only.
+                    with self.db:
+                        self.db.execute(
+                            "UPDATE example_dispatches SET completed = 1 "
+                            "WHERE id = ? AND simulated_turn_id IS NOT NULL", (task,)
+                        )
         if action == "start" and payload.get("kind", "demo") == "demo":
             if self.phase == "recovered" and task != self.task and reply.get("target") == "windows":
                 self.cancel_task = task if self.cancel_task is None else self.cancel_task

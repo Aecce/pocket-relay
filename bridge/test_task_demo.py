@@ -758,12 +758,21 @@ class TLSSubprocessTest(unittest.TestCase):
             self.assertEqual(receipt["state"], "acknowledged")
             self.assertEqual(str(uuid.UUID(receipt["simulated_turn_id"])),
                              receipt["simulated_turn_id"])
+            read_output = dict(options, action="session_example_output")
+            not_done = {"id": request_id, "session_id": session, "state": "acknowledged"}
+            self.assertEqual(call(read_output), {"session_example_output": not_done})
+            self.assertEqual(call(read_output), {"session_example_output": not_done})
             self.assertEqual(call(read), {"session_example_receipt": receipt})
+            done = dict(not_done, state="completed",
+                        text="Pocket Relay simulated task completed. No Codex request was sent.")
+            self.assertEqual(call(read_output), {"session_example_output": done})
+            self.assertEqual(call(read_output), {"session_example_output": done})
             # A replay of the same ID is normally idempotent. The CI fixture
             # nevertheless rejects its subsequent read so a UI replay is visible.
             with self.assertRaises(json.JSONDecodeError):
                 call(dict(options, action="session_example_start"))
             self.assertEqual(call(read), {"error": "synthetic_duplicate_or_mismatched_example_dispatch"})
+            self.assertEqual(call(read_output), {"error": "synthetic_duplicate_or_mismatched_example_dispatch"})
             self.assertFalse(audit.exists(), "Example actions must not change the legacy audit")
 
     @unittest.skipUnless(shutil.which("openssl"), "OpenSSL not installed")
