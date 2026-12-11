@@ -15,7 +15,7 @@ from unittest.mock import patch
 import uuid
 from pathlib import Path
 
-from task_demo import Demo, checksum_sample, configured_codex_reader, exchange
+from task_demo import CompletedExample, Demo, checksum_sample, configured_codex_reader, exchange
 
 BRIDGE = str(Path(__file__).with_name("task_demo.py"))
 SESSION_FIXTURE = str(Path(__file__).with_name("session_list_fixture.py"))
@@ -459,8 +459,37 @@ class ExampleDispatchTest(unittest.TestCase):
         self.assertEqual(first.handle(start), pending)
         restarted = self.connect(self.send)
         self.assertEqual(restarted.handle(self.request("session_example_receipt", token)), pending)
+        self.assertEqual(restarted.handle(self.request("session_example_output", token)),
+                         {"session_example_output": pending["session_example_receipt"]})
         self.assertEqual(restarted.handle(start), pending)
         self.assertEqual(self.sent, [(self.session, self.task)])
+
+    def test_output_distinguishes_completion_from_ack_and_never_dispatches_on_read(self):
+        def complete(session, task):
+            return CompletedExample(self.send(session, task))
+
+        first = self.connect(complete)
+        token = first.handle({"action": "pair", "code": first.code})["token"]
+        read = self.request("session_example_output", token)
+        self.assertEqual(first.handle(read), {"error": "unknown_example_receipt"})
+        self.assertEqual(first.handle(dict(read, path="ignored")), {"error": "invalid_request"})
+        first.handle(self.request("session_example_start", token))
+        restarted = self.connect(self.send)
+        pending_id = str(uuid.uuid4())
+        restarted.handle(self.request("session_example_start", token, id=pending_id))
+        self.assertEqual(restarted.handle(dict(read, id=pending_id)), {
+            "session_example_output": {"id": pending_id, "session_id": self.session,
+                                       "state": "acknowledged"}})
+        expected = {"session_example_output": {"id": self.task, "session_id": self.session,
+                    "state": "completed",
+                    "text": "Pocket Relay simulated task completed. No Codex request was sent."}}
+        self.assertEqual(restarted.handle(read), expected)
+        self.assertEqual(restarted.handle(read), expected)
+        self.assertEqual(restarted.handle(dict(read, token="")), {"error": "not_paired"})
+        repaired = self.connect(self.send, re_pair=True)
+        new_token = repaired.handle({"action": "pair", "code": repaired.code})["token"]
+        self.assertEqual(repaired.handle(dict(read, token=new_token)), {"error": "unknown_example_receipt"})
+        self.assertEqual(self.sent, [(self.session, self.task), (self.session, pending_id)])
 
     def test_scoped_receipt_cannot_be_adopted_after_repair_and_extra_inputs_rejected(self):
         first = self.connect(self.send)
@@ -592,6 +621,10 @@ class TLSSubprocessTest(unittest.TestCase):
         _, call, next_pin, retained = self.launch("--state-dir", directory)
         self.assertEqual((next_pin, retained), (pin, "retained"))
         self.assertEqual(call(dict(start, action="session_example_receipt"), expected=pin), first)
+        self.assertEqual(call(dict(start, action="session_example_output"), expected=pin),
+                         {"session_example_output": {
+                             "id": start["id"], "session_id": session, "state": "completed",
+                             "text": "Pocket Relay simulated task completed. No Codex request was sent."}})
         self.assertEqual(call(start, expected=pin), first)
 
     @unittest.skipUnless(shutil.which("openssl"), "OpenSSL not installed")

@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 
 from codex_session_probe import ProbeError, list_saved_session_ids
@@ -37,6 +38,7 @@ SESSION_EXAMPLE_DETAILS = {
 SESSION_EXAMPLES = tuple(SESSION_EXAMPLE_DETAILS)
 DISPATCH_EXAMPLE = "fixture-session-002"
 DISPATCH_LIMIT = 32
+EXAMPLE_OUTPUT = "Pocket Relay simulated task completed. No Codex request was sent."
 
 
 def canonical_id(value):
@@ -46,9 +48,15 @@ def canonical_id(value):
         return False
 
 
+@dataclass(frozen=True)
+class CompletedExample:
+    """A stand-in explicitly reports completion, not just acceptance."""
+    turn_id: str
+
+
 def simulate_dispatch(_session, _request_id):
-    """Return a local stand-in acknowledgement; no Codex, process, or network."""
-    return str(uuid.uuid4())
+    """Run the fixed local example; no Codex, process, or network."""
+    return CompletedExample(str(uuid.uuid4()))
 
 
 def checksum_sample():
@@ -100,7 +108,8 @@ class Demo:
             );
             CREATE TABLE IF NOT EXISTS example_dispatches (
                 id TEXT PRIMARY KEY, owner_digest TEXT NOT NULL,
-                session_id TEXT NOT NULL, simulated_turn_id TEXT
+                session_id TEXT NOT NULL, simulated_turn_id TEXT,
+                completed INTEGER NOT NULL DEFAULT 0
             );
         """)
         with self.db:
@@ -113,6 +122,9 @@ class Demo:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN cancelled INTEGER NOT NULL DEFAULT 0")
             if "owner_digest" not in columns:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN owner_digest TEXT")
+            dispatch_columns = {row[1] for row in self.db.execute("PRAGMA table_info(example_dispatches)")}
+            if "completed" not in dispatch_columns:
+                self.db.execute("ALTER TABLE example_dispatches ADD COLUMN completed INTEGER NOT NULL DEFAULT 0")
             if re_pair:
                 self.db.execute("DELETE FROM pairing")
         row = self.db.execute("SELECT digest FROM pairing WHERE id=1").fetchone()
@@ -172,11 +184,12 @@ class Demo:
             if not isinstance(session_id, str) or session_id not in SESSION_EXAMPLE_DETAILS:
                 return {"error": "unknown_session_example"}
             return {"session_example": {"id": session_id, "kind": SESSION_EXAMPLE_DETAILS[session_id]}}
-        if action in ("session_example_start", "session_example_receipt"):
+        if action in ("session_example_start", "session_example_receipt", "session_example_output"):
             if keys != {"action", "token", "id", "session_id"}:
                 return {"error": "invalid_request"}
             return self.example_receipt(payload["id"], payload["session_id"],
-                                        start=action == "session_example_start")
+                                        start=action == "session_example_start",
+                                        output=action == "session_example_output")
         if action == "start" and START_KEYS <= keys <= START_KEYS | {"target", "kind"}:
             task = payload.get("id")
             target = payload.get("target", "windows")
@@ -252,7 +265,7 @@ class Demo:
             return self.event_reply(task, after, stages, target=requested_target)
         return {"error": "invalid_request"}
 
-    def example_receipt(self, request_id, session_id, *, start):
+    def example_receipt(self, request_id, session_id, *, start, output=False):
         if not canonical_id(request_id):
             return {"error": "invalid_id"}
         if session_id != DISPATCH_EXAMPLE:
@@ -260,13 +273,19 @@ class Demo:
         # Own this receipt by pairing. Reserve the ID durably before dispatch,
         # so replays after a lost phone reply or uncertain provider never send again.
         row = self.db.execute(
-            "SELECT owner_digest, session_id, simulated_turn_id FROM example_dispatches WHERE id = ?",
+            "SELECT owner_digest, session_id, simulated_turn_id, completed FROM example_dispatches WHERE id = ?",
             (request_id,)
         ).fetchone()
         if row:
             if row[:2] != (self.token_digest, session_id):
                 return {"error": "unknown_example_receipt"}
-            turn_id = row[2]
+            turn_id, completed = row[2:]
+            if output:
+                preview = {"id": request_id, "session_id": session_id,
+                           "state": "acknowledged" if turn_id else "awaiting_confirmation"}
+                if turn_id and completed:
+                    preview.update(state="completed", text=EXAMPLE_OUTPUT)
+                return {"session_example_output": preview}
         elif not start:
             return {"error": "unknown_example_receipt"}
         else:
@@ -278,13 +297,15 @@ class Demo:
                     (request_id, self.token_digest, session_id)
                 )
             try:
-                turn_id = self.dispatch_example(session_id, request_id)
+                dispatched = self.dispatch_example(session_id, request_id)
             except (OSError, RuntimeError):
-                turn_id = None
+                dispatched = None
+            completed = isinstance(dispatched, CompletedExample)
+            turn_id = dispatched.turn_id if completed else dispatched
             if canonical_id(turn_id):
                 with self.db:
-                    self.db.execute("UPDATE example_dispatches SET simulated_turn_id = ? WHERE id = ?",
-                                    (turn_id, request_id))
+                    self.db.execute("UPDATE example_dispatches SET simulated_turn_id = ?, completed = ? WHERE id = ?",
+                                    (turn_id, int(completed), request_id))
             else:
                 turn_id = None
         receipt = {"id": request_id, "session_id": session_id,
