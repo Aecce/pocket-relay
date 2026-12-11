@@ -9,7 +9,8 @@ import uuid
 from unittest.mock import patch
 
 from codex_session_probe import (
-    ProbeError, _empty_thread_exchange, _probe, _verify_loaded_empty_thread, list_saved_session_ids,
+    ProbeError, _create_and_verify_empty_thread, _empty_thread_exchange, _probe,
+    _verify_loaded_empty_thread, list_saved_session_ids,
 )
 
 
@@ -34,6 +35,24 @@ if mode == "approval":
 send({"id": 1, "result": {"userAgent": "fixture"}})
 assert read() == {"method": "initialized"}
 request = read()
+if mode.startswith("live-"):
+    folder = pathlib.Path.cwd()
+    assert request == {"id": 2, "method": "thread/start", "params": {
+        "cwd": str(folder), "sandbox": "read-only", "ephemeral": True}}
+    sid = sys.argv[2]
+    send({"id": 2, "result": {"thread": {
+        "id": sid, "cwd": str(folder), "ephemeral": True, "turns": [], "path": None}}})
+    assert read() == {"id": 3, "method": "thread/loaded/list", "params": {"limit": 2}}
+    if mode == "live-stall":
+        (folder / "loaded-request-received").touch()
+        time.sleep(15)
+        sys.exit(0)
+    if mode == "live-approval":
+        send({"id": 88, "method": "item/commandExecution/requestApproval"})
+    else:
+        send({"id": 3, "result": {"data": [sid], "nextCursor": None}})
+    sys.stdin.readline()
+    sys.exit(0)
 assert request == {"id": 2, "method": "thread/list", "params": {
     "cwd": str(pathlib.Path.cwd()), "currentAccountOnly": True, "archived": False, "limit": 10}}
 if mode == "denied":
@@ -158,3 +177,37 @@ class EmptyThreadContractTests(unittest.TestCase):
                 json.dumps({"id": 3, "result": payload}).encode() + b"\n"))
             with self.subTest(payload=payload), self.assertRaisesRegex(ProbeError, "original live session"):
                 _verify_loaded_empty_thread(peer, self.session_id)
+
+
+class EmptyThreadSubprocessTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.session_id = str(uuid.uuid4())
+        self.processes = []
+
+    def run_fixture(self, mode, timeout=8):
+        def capture_process(proc, workspace):
+            self.processes.append(proc)
+            return _create_and_verify_empty_thread(proc, workspace)
+
+        try:
+            return _probe([sys.executable, "-I", "-u", "-c", FAKE, mode, self.session_id],
+                          self.folder, timeout=timeout, exchange_fn=capture_process)
+        finally:
+            self.assertEqual(len(self.processes), 1)
+            proc = self.processes[0]
+            self.assertIsNotNone(proc.poll())
+            self.assertTrue(proc.stdin.closed)
+            self.assertTrue(proc.stdout.closed)
+
+    def test_creates_and_reads_same_id_over_real_pipes(self):
+        self.assertEqual(self.run_fixture("live-ok"), self.session_id)
+
+    def test_refuses_approval_during_live_lookup(self):
+        with self.assertRaisesRegex(ProbeError, "no action approved"):
+            self.run_fixture("live-approval")
+
+    def test_stalled_reply_leaves_no_worker(self):
+        with self.assertRaisesRegex(ProbeError, "timed out"):
+            self.run_fixture("live-stall", timeout=3)
+        self.assertTrue((self.folder / "loaded-request-received").is_file())

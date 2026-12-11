@@ -125,7 +125,13 @@ def _verify_loaded_empty_thread(proc, thread_id):
     return thread_id
 
 
-def _probe(argv, workspace, timeout=8):
+def _create_and_verify_empty_thread(proc, workspace):
+    """Private protocol-check sequence, not a LAN or command-line entry point."""
+    thread_id = _empty_thread_exchange(proc, workspace)
+    return _verify_loaded_empty_thread(proc, thread_id)
+
+
+def _probe(argv, workspace, timeout=8, *, exchange_fn=_exchange):
     try:
         proc = subprocess.Popen(argv, cwd=workspace, stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, shell=False)
@@ -135,7 +141,7 @@ def _probe(argv, workspace, timeout=8):
 
     def exchange():
         try:
-            outcome.put(_exchange(proc, workspace))
+            outcome.put(exchange_fn(proc, workspace))
         except ProbeError as exc:
             outcome.put(exc)
         except (OSError, ValueError):
@@ -147,7 +153,7 @@ def _probe(argv, workspace, timeout=8):
         try:
             result = outcome.get(timeout=timeout)
         except Empty:
-            raise ProbeError("Codex session-list probe timed out") from None
+            raise ProbeError("Codex probe timed out") from None
         if isinstance(result, ProbeError):
             raise result
         return result
