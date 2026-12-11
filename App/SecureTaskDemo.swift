@@ -130,6 +130,20 @@ private struct DemoExampleDispatchReceipt: Decodable {
     }
 }
 
+private struct DemoExampleOutput: Decodable {
+    let id: String
+    let session_id: String
+    let state: String
+    let text: String?
+
+    func completedText(for requestID: String) -> String? {
+        // The bridge implements one fixed public example, not arbitrary output.
+        guard id == requestID, session_id == "fixture-session-002", state == "completed",
+              text == "Pocket Relay simulated task completed. No Codex request was sent." else { return nil }
+        return text
+    }
+}
+
 private struct DemoReply: Decodable {
     var error: String?
     var token: String?
@@ -138,6 +152,7 @@ private struct DemoReply: Decodable {
     var session_ids: [String]?
     var session_example: DemoSessionExample?
     var session_example_receipt: DemoExampleDispatchReceipt?
+    var session_example_output: DemoExampleOutput?
     var bridge_protocol: Int?
     var receipts: [DemoReceipt]?
     var target: String?
@@ -406,6 +421,7 @@ struct SecureTaskDemoView: View {
     @State private var sessionExampleMessage: String?
     @State private var exampleRequestID: String?
     @State private var exampleDispatchMessage: String?
+    @State private var exampleOutput: String?
     @State private var confirmExampleDispatch = false
     @State private var sessionError = false
     @State private var codexSessionIDs: [String]?
@@ -714,6 +730,7 @@ struct SecureTaskDemoView: View {
         clearTask()
         exampleRequestID = nil
         exampleDispatchMessage = nil
+        exampleOutput = nil
         endpoint = nil
         token = nil
         pairingCode = ""
@@ -942,6 +959,10 @@ struct SecureTaskDemoView: View {
             Text(exampleDispatchMessage).foregroundColor(.secondary)
                 .accessibilityIdentifier("demo.example.receipt.status")
         }
+        if let exampleOutput {
+            Text(verbatim: exampleOutput)
+                .accessibilityIdentifier("demo.example.output")
+        }
     }
 
     private func startExampleDispatch() {
@@ -978,8 +999,14 @@ struct SecureTaskDemoView: View {
                 case "unknown_example_receipt": exampleDispatchMessage = "未找到原模拟任务回执，未重发"
                 case "example_dispatch_limit": exampleDispatchMessage = "桥接的模拟回执已满，未启动任务"
                 case nil:
-                    exampleDispatchMessage = reply.session_example_receipt?.label(for: id)
-                        ?? "模拟任务回执无效，未重发"
+                    guard let receipt = reply.session_example_receipt, let label = receipt.label(for: id) else {
+                        exampleDispatchMessage = "模拟任务回执无效，未重发"
+                        return
+                    }
+                    exampleDispatchMessage = label
+                    if receipt.state == "acknowledged" {
+                        await readExampleOutput(id: id, endpoint: endpoint, token: token)
+                    }
                 default: exampleDispatchMessage = "未能确认原模拟任务，未重发"
                 }
             } catch DemoNetworkError.fingerprintMismatch {
@@ -988,6 +1015,17 @@ struct SecureTaskDemoView: View {
                 exampleDispatchMessage = "模拟任务待确认，未重发"
             }
         }
+    }
+
+    private func readExampleOutput(id: String, endpoint: DemoEndpoint, token: String) async {
+        // Optional for compatibility with older bridges. A failed output read
+        // does not invalidate a verified receipt or start a replacement task.
+        guard let reply = try? await DemoConnection(endpoint).call(.init(
+            action: "session_example_output", token: token, id: id, session_id: "fixture-session-002"
+        )), exampleRequestID == id, self.token == token, reply.error == nil,
+            let output = reply.session_example_output?.completedText(for: id) else { return }
+        exampleOutput = output
+        exampleDispatchMessage = "内置模拟任务已完成"
     }
 
     private func readSessionExamples() {
