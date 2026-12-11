@@ -8,7 +8,9 @@ import unittest
 import uuid
 from unittest.mock import patch
 
-from codex_session_probe import ProbeError, _empty_thread_exchange, _probe, list_saved_session_ids
+from codex_session_probe import (
+    ProbeError, _empty_thread_exchange, _probe, _verify_loaded_empty_thread, list_saved_session_ids,
+)
 
 
 FAKE = r"""
@@ -120,7 +122,8 @@ class EmptyThreadContractTests(unittest.TestCase):
 
     def test_rejects_inconsistent_response(self):
         for fields in ({"cwd": str(self.workspace.parent)}, {"ephemeral": False},
-                       {"turns": [{"id": "unexpected"}]}, {"id": "not-a-uuid"}):
+                       {"path": "unexpected-rollout"}, {"turns": [{"id": "unexpected"}]},
+                       {"id": "not-a-uuid"}):
             with self.subTest(fields=fields), self.assertRaises(ProbeError):
                 _empty_thread_exchange(self.peer(**fields), self.workspace)
 
@@ -133,3 +136,25 @@ class EmptyThreadContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ProbeError, "empty session") as cm:
             _empty_thread_exchange(error, self.workspace)
         self.assertNotIn("do-not-leak-this", str(cm.exception))
+
+
+    def test_same_worker_read_contains_only_the_original_live_session(self):
+        peer = self.peer()
+        peer.stdout = io.BytesIO(peer.stdout.getvalue() + json.dumps({
+            "id": 3, "result": {"data": [self.session_id], "nextCursor": None}
+        }).encode() + b"\n")
+        sid = _empty_thread_exchange(peer, self.workspace)
+        self.assertEqual(_verify_loaded_empty_thread(peer, sid), sid)
+        sent = [json.loads(line) for line in peer.stdin.getvalue().splitlines()]
+        self.assertEqual([f["method"] for f in sent],
+                         ["initialize", "initialized", "thread/start", "thread/loaded/list"])
+        self.assertEqual(sent[-1]["params"], {"limit": 2})
+
+    def test_missing_foreign_or_paginated_loaded_sessions_are_not_accepted(self):
+        for payload in ({"data": []}, {"data": ["foreign"]},
+                        {"data": [self.session_id, "foreign"]},
+                        {"data": [self.session_id], "nextCursor": "unexpected"}):
+            peer = SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO(
+                json.dumps({"id": 3, "result": payload}).encode() + b"\n"))
+            with self.subTest(payload=payload), self.assertRaisesRegex(ProbeError, "original live session"):
+                _verify_loaded_empty_thread(peer, self.session_id)

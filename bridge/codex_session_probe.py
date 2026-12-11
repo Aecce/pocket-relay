@@ -99,7 +99,8 @@ def _empty_thread_exchange(proc, workspace):
     }})
     result = _reply(proc.stdout, 2, operation="empty session")
     thread = result.get("thread")
-    if not isinstance(thread, dict) or thread.get("ephemeral") is not True or thread.get("turns") != []:
+    if (not isinstance(thread, dict) or thread.get("ephemeral") is not True
+            or thread.get("turns") != [] or thread.get("path") is not None):
         raise ProbeError("Expected a fresh empty ephemeral Codex session")
     folder = thread.get("cwd")
     if (not isinstance(folder, str) or not os.path.isabs(folder)
@@ -112,6 +113,15 @@ def _empty_thread_exchange(proc, workspace):
         valid = False
     if not valid:
         raise ProbeError("Invalid Codex session ID")
+    return thread_id
+
+
+def _verify_loaded_empty_thread(proc, thread_id):
+    """Checks the same clean, still-live worker; never resumes stored history."""
+    _send(proc.stdin, {"id": 3, "method": "thread/loaded/list", "params": {"limit": 2}})
+    loaded = _reply(proc.stdout, 3, operation="loaded session list")
+    if loaded.get("data") != [thread_id] or loaded.get("nextCursor") is not None:
+        raise ProbeError("The isolated worker did not return exactly the original live session")
     return thread_id
 
 
