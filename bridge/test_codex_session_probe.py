@@ -1,5 +1,6 @@
 import io
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import sys
@@ -10,7 +11,7 @@ from unittest.mock import patch
 
 from codex_session_probe import (
     ProbeError, _create_and_verify_empty_thread, _empty_thread_exchange, _probe,
-    _verify_loaded_empty_thread, list_saved_session_ids,
+    _probe_fresh_empty_thread, _verify_loaded_empty_thread, list_saved_session_ids,
 )
 
 
@@ -35,6 +36,17 @@ if mode == "approval":
 send({"id": 1, "result": {"userAgent": "fixture"}})
 assert read() == {"method": "initialized"}
 request = read()
+if mode == "live-clean":
+    import os
+    root = pathlib.Path.cwd().parent
+    for key in ("HOME", "USERPROFILE", "CODEX_HOME", "APPDATA", "LOCALAPPDATA", "TEMP"):
+        path = pathlib.Path(os.environ[key])
+        assert path.parent == root and path.is_dir() and not list(path.iterdir()), key
+    assert not list(pathlib.Path.cwd().iterdir())
+    assert not any(key in os.environ for key in (
+        "OPENAI_API_KEY", "CODEX_API_KEY", "HTTP_PROXY", "HTTPS_PROXY", "POCKET_RELAY_TEST_SENTINEL"
+    ))
+    pathlib.Path(sys.argv[3]).write_text(str(root), encoding="utf-8")
 if mode.startswith("live-"):
     folder = pathlib.Path.cwd()
     assert request == {"id": 2, "method": "thread/start", "params": {
@@ -211,3 +223,20 @@ class EmptyThreadSubprocessTests(unittest.TestCase):
         with self.assertRaisesRegex(ProbeError, "timed out"):
             self.run_fixture("live-stall", timeout=3)
         self.assertTrue((self.folder / "loaded-request-received").is_file())
+
+
+    def test_fresh_profile_and_workspace_are_not_inherited(self):
+        marker = self.folder / "fixture-root"
+        with patch.dict(os.environ, {
+            "OPENAI_API_KEY": "synthetic",
+            "CODEX_API_KEY": "synthetic",
+            "HTTPS_PROXY": "http://fixture.invalid",
+            "POCKET_RELAY_TEST_SENTINEL": "synthetic",
+            "CODEX_HOME": str(self.folder),
+        }):
+            argv = [sys.executable, "-I", "-u", "-c", FAKE, "live-clean",
+                    self.session_id, str(marker)]
+            self.assertEqual(_probe_fresh_empty_thread(argv), self.session_id)
+        root = Path(marker.read_text(encoding="utf-8"))
+        self.assertFalse(root.exists())
+        self.assertTrue(self.folder.is_dir())

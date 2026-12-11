@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 from queue import Empty, Queue
 import subprocess
+from tempfile import TemporaryDirectory
 from threading import Thread
 import uuid
 
@@ -131,10 +132,10 @@ def _create_and_verify_empty_thread(proc, workspace):
     return _verify_loaded_empty_thread(proc, thread_id)
 
 
-def _probe(argv, workspace, timeout=8, *, exchange_fn=_exchange):
+def _probe(argv, workspace, timeout=8, *, exchange_fn=_exchange, env=None):
     try:
         proc = subprocess.Popen(argv, cwd=workspace, stdin=subprocess.PIPE,
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, shell=False)
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, shell=False, env=env)
     except OSError:
         raise ProbeError("Could not start the selected Codex executable") from None
     outcome = Queue(maxsize=1)
@@ -166,6 +167,41 @@ def _probe(argv, workspace, timeout=8, *, exchange_fn=_exchange):
         if not worker.is_alive():
             proc.stdin.close()
             proc.stdout.close()
+
+
+def _probe_fresh_empty_thread(argv, timeout=8):
+    """Private check for a trusted worker in an independently offline test host.
+
+    Uses fresh workspace/profile directories and a minimal environment. This
+    is not a network sandbox or a general-purpose credential-isolation boundary.
+    No turn is sent and this helper is not exposed through the LAN or CLI.
+    """
+    env = {"PATH": os.defpath}
+    if os.name == "nt":
+        system_root = os.environ.get("SystemRoot")
+        if not system_root or not Path(system_root).is_absolute():
+            raise ProbeError("Windows system directory is unavailable")
+        env = {"SystemRoot": system_root, "WINDIR": system_root,
+               "PATH": str(Path(system_root) / "System32")}
+
+    with TemporaryDirectory(prefix="pocket-relay-empty-") as root:
+        base = Path(root).resolve()
+        # Windows and Unix select different home/profile/cache directories.
+        for subdir, keys in (
+            ("home", ("HOME", "USERPROFILE")),
+            ("codex", ("CODEX_HOME",)),
+            ("config", ("XDG_CONFIG_HOME", "APPDATA")),
+            ("cache", ("XDG_CACHE_HOME", "LOCALAPPDATA")),
+            ("data", ("XDG_DATA_HOME",)),
+            ("state", ("XDG_STATE_HOME",)),
+            ("temp", ("TEMP", "TMP", "TMPDIR")),
+        ):
+            folder = base / subdir
+            folder.mkdir()
+            env.update({key: str(folder) for key in keys})
+        workspace = base / "workspace"
+        workspace.mkdir()
+        return _probe(argv, workspace, timeout, exchange_fn=_create_and_verify_empty_thread, env=env)
 
 
 def list_saved_session_ids(codex_exe, workspace, timeout=8):
