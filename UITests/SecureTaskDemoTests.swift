@@ -239,11 +239,21 @@ final class SecureTaskDemoTests: XCTestCase {
         XCTAssertTrue(savedRequest.hasPrefix("模拟提交编号："))
         let submittedID = String(savedRequest.dropFirst("模拟提交编号：".count))
         XCTAssertEqual(UUID(uuidString: submittedID)?.uuidString.lowercased(), submittedID)
+        XCTAssertFalse(afterRejection.staticTexts["demo.example.output"].exists)
         afterRejection.terminate()
 
-        let recoveredExample = launch(pin: TaskDemoFixture.fingerprint)
-        waitForText(recoveredExample, "模拟任务已接收", timeout: 20,
+        let acknowledgedExample = launch(pin: TaskDemoFixture.fingerprint)
+        waitForText(acknowledgedExample, "模拟任务已接收", timeout: 20,
                     element: "demo.example.receipt.status")
+        XCTAssertEqual(acknowledgedExample.staticTexts["demo.example.request.id"].label, savedRequest)
+        XCTAssertFalse(acknowledgedExample.staticTexts["demo.example.output"].exists)
+        acknowledgedExample.terminate()
+
+        let recoveredExample = launch(pin: TaskDemoFixture.fingerprint)
+        waitForText(recoveredExample, "内置模拟任务已完成", timeout: 20,
+                    element: "demo.example.receipt.status")
+        waitForText(recoveredExample, "Pocket Relay simulated task completed. No Codex request was sent.",
+                    timeout: 20, element: "demo.example.output")
         XCTAssertEqual(recoveredExample.staticTexts["demo.example.request.id"].label, savedRequest)
         XCTAssertTrue(recoveredExample.buttons["demo.example.receipt.read"].exists)
         XCTAssertFalse(recoveredExample.buttons["demo.example.dispatch"].exists)
