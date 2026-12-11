@@ -14,6 +14,7 @@ from pathlib import Path
 from queue import Empty, Queue
 import subprocess
 from threading import Thread
+import uuid
 
 MAX_LINE = 1024 * 1024
 MAX_FRAMES = 128
@@ -29,7 +30,7 @@ def _send(pipe, message):
     pipe.flush()
 
 
-def _reply(pipe, request_id):
+def _reply(pipe, request_id, *, operation="initialize or list"):
     for _ in range(MAX_FRAMES):
         line = pipe.readline(MAX_LINE + 1)
         if not line:
@@ -49,7 +50,7 @@ def _reply(pipe, request_id):
         if type(frame.get("id")) is not int or frame["id"] != request_id:
             raise ProbeError("Unexpected Codex response ID")
         if "error" in frame:
-            raise ProbeError("Codex rejected the initialize or list request")
+            raise ProbeError(f"Codex rejected the {operation} request")
         result = frame.get("result")
         if not isinstance(result, dict):
             raise ProbeError("Missing Codex result")
@@ -57,12 +58,16 @@ def _reply(pipe, request_id):
     raise ProbeError("Too many Codex frames before reply")
 
 
-def _exchange(proc, workspace):
+def _initialize(proc):
     _send(proc.stdin, {"id": 1, "method": "initialize", "params": {
         "clientInfo": {"name": "pocket_relay", "title": "Pocket Relay", "version": "0.8.0"}
     }})
     _reply(proc.stdout, 1)
     _send(proc.stdin, {"method": "initialized"})
+
+
+def _exchange(proc, workspace):
+    _initialize(proc)
     _send(proc.stdin, {"id": 2, "method": "thread/list", "params": {
         "cwd": str(workspace), "currentAccountOnly": True, "archived": False, "limit": PAGE_SIZE
     }})
@@ -84,6 +89,30 @@ def _exchange(proc, workspace):
             raise ProbeError("Invalid Codex session ID")
         session_ids.append(sid)
     return session_ids
+
+
+def _empty_thread_exchange(proc, workspace):
+    """Tested against a stand-in only. Not reachable from the CLI or LAN bridge."""
+    _initialize(proc)
+    _send(proc.stdin, {"id": 2, "method": "thread/start", "params": {
+        "cwd": str(workspace), "sandbox": "read-only", "ephemeral": True
+    }})
+    result = _reply(proc.stdout, 2, operation="empty session")
+    thread = result.get("thread")
+    if not isinstance(thread, dict) or thread.get("ephemeral") is not True or thread.get("turns") != []:
+        raise ProbeError("Expected a fresh empty ephemeral Codex session")
+    folder = thread.get("cwd")
+    if (not isinstance(folder, str) or not os.path.isabs(folder)
+            or os.path.normcase(os.path.normpath(folder)) != os.path.normcase(str(workspace))):
+        raise ProbeError("Codex returned a session outside the requested workspace")
+    thread_id = thread.get("id")
+    try:
+        valid = isinstance(thread_id, str) and len(thread_id) == 36 and str(uuid.UUID(thread_id)) == thread_id
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ProbeError("Invalid Codex session ID")
+    return thread_id
 
 
 def _probe(argv, workspace, timeout=8):

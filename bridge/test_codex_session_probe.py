@@ -1,10 +1,14 @@
+import io
+import json
 from pathlib import Path
+from types import SimpleNamespace
 import sys
 import tempfile
 import unittest
+import uuid
 from unittest.mock import patch
 
-from codex_session_probe import ProbeError, _probe, list_saved_session_ids
+from codex_session_probe import ProbeError, _empty_thread_exchange, _probe, list_saved_session_ids
 
 
 FAKE = r"""
@@ -92,3 +96,40 @@ class SessionProbeTests(unittest.TestCase):
                 self.assertEqual(list_saved_session_ids(fake_exe, parent), [])
             probe.assert_called_once_with(
                 [str(fake_exe), "app-server", "--listen", "stdio://"], parent, 8)
+
+
+class EmptyThreadContractTests(unittest.TestCase):
+    def setUp(self):
+        self.workspace = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.session_id = str(uuid.uuid4())
+
+    def peer(self, response=None, **overrides):
+        thread = {"id": self.session_id, "cwd": str(self.workspace), "ephemeral": True,
+                  "turns": [], "preview": "never forwarded"} | overrides
+        frames = [{"id": 1, "result": {}}, response or {"id": 2, "result": {"thread": thread}}]
+        return SimpleNamespace(stdin=io.BytesIO(),
+                               stdout=io.BytesIO(b"".join(json.dumps(f).encode() + b"\n" for f in frames)))
+
+    def test_only_creates_an_empty_thread_and_returns_its_id(self):
+        peer = self.peer()
+        self.assertEqual(_empty_thread_exchange(peer, self.workspace), self.session_id)
+        sent = [json.loads(line) for line in peer.stdin.getvalue().splitlines()]
+        self.assertEqual([f["method"] for f in sent], ["initialize", "initialized", "thread/start"])
+        self.assertEqual(sent[-1]["params"], {"cwd": str(self.workspace), "sandbox": "read-only",
+                                             "ephemeral": True})
+
+    def test_rejects_inconsistent_response(self):
+        for fields in ({"cwd": str(self.workspace.parent)}, {"ephemeral": False},
+                       {"turns": [{"id": "unexpected"}]}, {"id": "not-a-uuid"}):
+            with self.subTest(fields=fields), self.assertRaises(ProbeError):
+                _empty_thread_exchange(self.peer(**fields), self.workspace)
+
+    def test_never_replies_to_approval_or_surfaces_provider_error(self):
+        approval = self.peer(response={"id": 9, "method": "item/commandExecution/requestApproval"})
+        with self.assertRaisesRegex(ProbeError, "no action approved"):
+            _empty_thread_exchange(approval, self.workspace)
+        self.assertEqual(len(approval.stdin.getvalue().splitlines()), 3)
+        error = self.peer(response={"id": 2, "error": {"code": -32603, "message": "do-not-leak-this"}})
+        with self.assertRaisesRegex(ProbeError, "empty session") as cm:
+            _empty_thread_exchange(error, self.workspace)
+        self.assertNotIn("do-not-leak-this", str(cm.exception))
