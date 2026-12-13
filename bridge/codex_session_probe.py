@@ -67,14 +67,24 @@ def _turn_uuid(value):
 
 
 def _read_fixture_turn(pipe, thread_id, request_id):
-    """Match one simulated app-server turn; pure reads, no live entry point.
+    """Strict single-message smoke test. The caller bounds the read time."""
+    return _parse_fixture_turn(pipe, thread_id, request_id, phased=False)
 
-    Intentionally accepts a single assistant message from one isolated turn.
-    The caller must provide a bounded or timed byte stream.
+
+def _read_phased_fixture_turn(pipe, thread_id, request_id):
+    """Read a simulated completed turn; None means no unambiguous preview.
+
+    This is a read-only fixture path, not a live adapter or retry signal.
     """
+    return _parse_fixture_turn(pipe, thread_id, request_id, phased=True)
+
+
+def _parse_fixture_turn(pipe, thread_id, request_id, *, phased):
     if not _turn_uuid(thread_id) or type(request_id) is not int:
         raise ProbeError("Invalid fixture turn scope")
-    ack = done = message = None
+    ack = done = first_message = first_final = item_turn = None
+    count = final_count = 0
+    unknown_phase = False
     for _ in range(MAX_FRAMES):
         line = pipe.readline(MAX_LINE + 1)
         if not line or len(line) > MAX_LINE or not line.endswith(b"\n"):
@@ -109,9 +119,22 @@ def _read_fixture_turn(pipe, thread_id, request_id):
                 if item.get("type") != "agentMessage":
                     continue
                 turn_id, body = params.get("turnId"), item.get("text")
-                if done is not None or message is not None or not _turn_uuid(turn_id) or not isinstance(body, str):
+                if (done is not None or not _turn_uuid(turn_id) or not isinstance(body, str)
+                        or (item_turn is not None and turn_id != item_turn)
+                        or (not phased and count)):
                     raise ProbeError("Invalid or duplicate fixture assistant message")
-                message = (turn_id, body)
+                item_turn = turn_id
+                count += 1
+                phase = item.get("phase")
+                if count == 1 and (not phased or phase is None):
+                    first_message = body
+                if phased:
+                    if phase == "final_answer":
+                        final_count += 1
+                        if final_count == 1:
+                            first_final = body
+                    elif phase not in (None, "commentary", "partial_answer"):
+                        unknown_phase = True
             else:
                 turn = params.get("turn")
                 if (done is not None or not isinstance(turn, dict) or not _turn_uuid(turn.get("id"))
@@ -119,9 +142,15 @@ def _read_fixture_turn(pipe, thread_id, request_id):
                     raise ProbeError("Invalid fixture completion")
                 done = turn["id"]
         if ack is not None and done is not None:
-            if ack != done or message is None or message[0] != ack:
+            if ack != done or (count and item_turn != ack) or (not phased and count != 1):
                 raise ProbeError("Fixture turn or message did not match")
-            return ack, message[1]
+            if not phased:
+                return ack, first_message
+            if unknown_phase:
+                return ack, None
+            if final_count == 1:
+                return ack, first_final or None
+            return ack, (first_message or None) if count == 1 else None
     raise ProbeError("Fixture turn exceeded frame budget")
 
 

@@ -16,7 +16,7 @@ from unittest.mock import patch
 import uuid
 from pathlib import Path
 
-from codex_session_probe import ProbeError, _read_fixture_turn
+from codex_session_probe import ProbeError, _read_fixture_turn, _read_phased_fixture_turn
 from task_demo import CompletedExample, Demo, checksum_sample, configured_codex_reader, exchange
 
 BRIDGE = str(Path(__file__).with_name("task_demo.py"))
@@ -512,9 +512,41 @@ class ExampleDispatchTest(unittest.TestCase):
         ]
         return thread, text, frames
 
-    def parse_fixture_turn(self, frames, thread):
+    def parse_fixture_turn(self, frames, thread, *, phased=False):
         pipe = io.BytesIO(b"".join(json.dumps(frame).encode() + b"\n" for frame in frames))
-        return _read_fixture_turn(pipe, thread, 4)
+        read = _read_phased_fixture_turn if phased else _read_fixture_turn
+        return read(pipe, thread, 4)
+
+    def test_phased_fixture_separates_completion_from_preview(self):
+        thread, text, (ack, item, done) = self.fixture_frames()
+
+        def message(phase, body):
+            return dict(item, params=dict(item["params"], item={
+                "type": "agentMessage", "phase": phase, "text": body}))
+
+        progress = message("commentary", "准备中")
+        partial = message("partial_answer", "尚未完成")
+        final = message("final_answer", text)
+        cases = [
+            ("explicit final", [progress, partial, final], text),
+            ("legacy absent phase", [item], text),
+            ("legacy null phase", [message(None, text)], text),
+            ("progress only", [progress], None),
+            ("partial only", [partial], None),
+            ("no assistant items", [], None),
+            ("two finals", [final, message("final_answer", "另一个")], None),
+            ("multiple legacy", [item, item], None),
+            ("unrecognized phase", [message("new_type", "不应显示"), final], None),
+        ]
+        for name, items, expected in cases:
+            with self.subTest(name=name):
+                self.assertEqual(self.parse_fixture_turn([*items, done, ack], thread, phased=True),
+                                 (self.turn, expected))
+        with self.assertRaises(ProbeError):
+            self.parse_fixture_turn([ack, progress, final, done], thread)
+        wrong_turn = dict(final, params=dict(final["params"], turnId=str(uuid.uuid4())))
+        with self.assertRaises(ProbeError):
+            self.parse_fixture_turn([ack, progress, wrong_turn, done], thread, phased=True)
 
     def test_fixture_protocol_output_survives_lost_client_reply_without_duplicate(self):
         thread, text, frames = self.fixture_frames()
@@ -525,7 +557,12 @@ class ExampleDispatchTest(unittest.TestCase):
             foreign = {"method": "item/completed", "params": {
                 "threadId": str(uuid.uuid4()), "turnId": self.turn,
                 "item": {"type": "agentMessage", "text": "not this task"}}}
-            turn, output = self.parse_fixture_turn([foreign, frames[1], frames[0], frames[2]], thread)
+            progress = dict(frames[1], params=dict(frames[1]["params"], item={
+                "type": "agentMessage", "phase": "commentary", "text": "正在处理"}))
+            final = dict(frames[1], params=dict(frames[1]["params"], item={
+                "type": "agentMessage", "phase": "final_answer", "text": text}))
+            turn, output = self.parse_fixture_turn(
+                [foreign, progress, final, frames[0], frames[2]], thread, phased=True)
             return CompletedExample(turn, output)
 
         first = self.connect(provider)
