@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   local-conversation:
-    if: github.repository == 'Aecce/pocket-relay' && github.run_attempt == 1 && github.event.before == 'fefe62184b5cdfbfea580fe6bfbd9dbf095d847d'
+    if: github.repository == 'Aecce/pocket-relay' && github.run_attempt == 1 && github.event.before == '72d21fd1b64c65b4725a06022e42e9331a8b990f'
     runs-on: ubuntu-22.04
     timeout-minutes: 8
     steps:
@@ -80,15 +80,26 @@ jobs:
                   seen.append(False)
                   length = int(self.headers.get("Content-Length", 0))
                   if len(seen) != 1 or not 0 < length < 1048576 or self.headers.get("Authorization"):
+                      print(f"FIXTURE_REFUSED: count={len(seen)} length_ok={0 < length < 1048576} auth_present={bool(self.headers.get('Authorization'))}", flush=True)
                       self.send_error(400)
                       return
                   request = json.loads(self.rfile.read(length))
-                  prompts = [
-                      p.get("text") for item in request.get("input", []) if item.get("role") == "user"
-                      for p in item.get("content", []) if p.get("type") == "input_text"
-                  ]
-                  seen[0] = request.get("model") == MODEL and prompts == [PROMPT]
+                  prompts = []
+                  for item in request.get("input", []):
+                      if item.get("role") != "user":
+                          continue
+                      content = item.get("content", [])
+                      if isinstance(content, str):
+                          prompts.append(content)
+                      elif isinstance(content, list):
+                          prompts.extend(p.get("text") for p in content
+                                         if isinstance(p, dict) and p.get("type") == "input_text")
+                  matches = prompts.count(PROMPT)
+                  # Codex adds its own environment context as a separate message.
+                  model_ok = request.get("model") == MODEL
+                  seen[0] = model_ok and matches == 1
                   if not seen[0]:
+                      print(f"FIXTURE_REFUSED: model_ok={model_ok} matching_prompts={matches} user_items={len(prompts)}", flush=True)
                       self.send_error(400)
                       return
                   print("ONE_FIXED_PROMPT_RECEIVED", flush=True)
