@@ -137,9 +137,9 @@ private struct DemoExampleOutput: Decodable {
     let text: String?
 
     func completedText(for requestID: String) -> String? {
-        // The bridge implements one fixed public example, not arbitrary output.
+        // Only the paired bridge's bounded text for this completed example may be displayed.
         guard id == requestID, session_id == "fixture-session-002", state == "completed",
-              text == "Pocket Relay simulated task completed. No Codex request was sent." else { return nil }
+              let text, !text.isEmpty, text.utf8.count <= 2_048 else { return nil }
         return text
     }
 }
