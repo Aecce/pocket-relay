@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   offline-empty-session:
-    if: github.repository == 'Aecce/pocket-relay' && github.run_attempt == 1 && github.event.before == '33167878695d13bcd603fe63f6c66c525f1faf74'
+    if: github.repository == 'Aecce/pocket-relay' && github.run_attempt == 1 && github.event.before == 'f2df282dd4185a8c00d47ee1159d3338fc74b827'
     runs-on: ubuntu-22.04
     timeout-minutes: 8
     steps:
@@ -48,7 +48,7 @@ jobs:
           require(os.readlink("/proc/self/ns/net") != parent_ns, "STOP: no new network namespace")
           require({name for _, name in socket.if_nameindex()} == {"lo"}, "STOP: non-loopback interface")
           require(os.getuid() != 0 and not os.getgroups(), "STOP: child privilege was not dropped")
-          require(not os.environ, "STOP: inherited environment")
+          require(dict(os.environ) == {"LC_ALL": "C"}, "STOP: inherited environment")
           print("OFFLINE_PREFLIGHT_OK", flush=True)
 
           spec = importlib.util.spec_from_file_location("codex_session_probe", module_path)
@@ -65,5 +65,5 @@ jobs:
           sudo --non-interactive /usr/bin/unshare --net -- \
             /usr/bin/setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups \
             --no-new-privs --bounding-set=-all -- \
-            /usr/bin/env -i /usr/bin/python3 -I -B "$PWD/probe.py" "$host_netns" \
+            /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B "$PWD/probe.py" "$host_netns" \
             "$GITHUB_WORKSPACE/bridge/codex_session_probe.py" "$PWD/pkg/bin/codex"
