@@ -252,8 +252,14 @@ final class SecureTaskDemoTests: XCTestCase {
         let recoveredExample = launch(pin: TaskDemoFixture.fingerprint)
         waitForText(recoveredExample, "内置模拟任务已完成", timeout: 20,
                     element: "demo.example.receipt.status")
-        waitForText(recoveredExample, "Pocket Relay simulated task completed. No Codex request was sent.",
-                    timeout: 20, element: "demo.example.output")
+        #if POCKET_RELAY_FRESH_REPLY
+        let expectedReply = TaskDemoFixture.expectedReply
+        XCTAssertNotNil(expectedReply.range(of: #"^POCKET_RELAY_FIXTURE_REPLY_[0-9a-f]{32}$"#,
+                                            options: .regularExpression))
+        #else
+        let expectedReply = "Pocket Relay simulated task completed. No Codex request was sent."
+        #endif
+        waitForText(recoveredExample, expectedReply, timeout: 20, element: "demo.example.output")
         XCTAssertEqual(recoveredExample.staticTexts["demo.example.request.id"].label, savedRequest)
         XCTAssertTrue(recoveredExample.buttons["demo.example.receipt.read"].exists)
         XCTAssertFalse(recoveredExample.buttons["demo.example.dispatch"].exists)
