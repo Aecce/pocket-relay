@@ -59,6 +59,72 @@ def _reply(pipe, request_id, *, operation="initialize or list"):
     raise ProbeError("Too many Codex frames before reply")
 
 
+def _turn_uuid(value):
+    try:
+        return isinstance(value, str) and len(value) == 36 and str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def _read_fixture_turn(pipe, thread_id, request_id):
+    """Match one simulated app-server turn; pure reads, no live entry point.
+
+    Intentionally accepts a single assistant message from one isolated turn.
+    The caller must provide a bounded or timed byte stream.
+    """
+    if not _turn_uuid(thread_id) or type(request_id) is not int:
+        raise ProbeError("Invalid fixture turn scope")
+    ack = done = message = None
+    for _ in range(MAX_FRAMES):
+        line = pipe.readline(MAX_LINE + 1)
+        if not line or len(line) > MAX_LINE or not line.endswith(b"\n"):
+            raise ProbeError("Invalid or missing fixture turn frame")
+        try:
+            frame = json.loads(line)
+        except (ValueError, UnicodeError, RecursionError):
+            raise ProbeError("Invalid fixture turn JSON") from None
+        if not isinstance(frame, dict):
+            raise ProbeError("Invalid fixture turn response")
+        method = frame.get("method")
+        if "id" in frame:
+            if "method" in frame:
+                raise ProbeError("Unexpected server request; no action approved")
+            if type(frame["id"]) is not int or frame["id"] != request_id or ack is not None or "error" in frame:
+                raise ProbeError("Invalid fixture turn acknowledgement")
+            result = frame.get("result")
+            turn = result.get("turn") if isinstance(result, dict) else None
+            ack = turn.get("id") if isinstance(turn, dict) else None
+            if not _turn_uuid(ack):
+                raise ProbeError("Invalid acknowledged fixture turn ID")
+        elif method in ("item/completed", "turn/completed"):
+            params = frame.get("params")
+            if not isinstance(params, dict):
+                raise ProbeError("Invalid fixture notification")
+            if params.get("threadId") != thread_id:
+                continue
+            if method == "item/completed":
+                item = params.get("item")
+                if not isinstance(item, dict):
+                    raise ProbeError("Invalid fixture message")
+                if item.get("type") != "agentMessage":
+                    continue
+                turn_id, body = params.get("turnId"), item.get("text")
+                if done is not None or message is not None or not _turn_uuid(turn_id) or not isinstance(body, str):
+                    raise ProbeError("Invalid or duplicate fixture assistant message")
+                message = (turn_id, body)
+            else:
+                turn = params.get("turn")
+                if (done is not None or not isinstance(turn, dict) or not _turn_uuid(turn.get("id"))
+                        or turn.get("status") != "completed"):
+                    raise ProbeError("Invalid fixture completion")
+                done = turn["id"]
+        if ack is not None and done is not None:
+            if ack != done or message is None or message[0] != ack:
+                raise ProbeError("Fixture turn or message did not match")
+            return ack, message[1]
+    raise ProbeError("Fixture turn exceeded frame budget")
+
+
 def _initialize(proc):
     _send(proc.stdin, {"id": 1, "method": "initialize", "params": {
         "clientInfo": {"name": "pocket_relay", "title": "Pocket Relay", "version": "0.8.0"}

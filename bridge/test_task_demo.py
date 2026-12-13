@@ -1,3 +1,4 @@
+import io
 import hashlib
 import hmac
 import json
@@ -15,6 +16,7 @@ from unittest.mock import patch
 import uuid
 from pathlib import Path
 
+from codex_session_probe import ProbeError, _read_fixture_turn
 from task_demo import CompletedExample, Demo, checksum_sample, configured_codex_reader, exchange
 
 BRIDGE = str(Path(__file__).with_name("task_demo.py"))
@@ -497,6 +499,72 @@ class ExampleDispatchTest(unittest.TestCase):
         new_token = repaired.handle({"action": "pair", "code": repaired.code})["token"]
         self.assertEqual(repaired.handle(dict(read, token=new_token)), {"error": "unknown_example_receipt"})
         self.assertEqual(self.sent, [(self.session, self.task), (self.session, pending_id)])
+
+    def fixture_frames(self):
+        thread = str(uuid.uuid4())
+        text = f"收到，结果如下：\n{uuid.uuid4().hex}"
+        frames = [
+            {"id": 4, "result": {"turn": {"id": self.turn}}},
+            {"method": "item/completed", "params": {"threadId": thread, "turnId": self.turn,
+             "item": {"type": "agentMessage", "text": text}}},
+            {"method": "turn/completed", "params": {"threadId": thread,
+             "turn": {"id": self.turn, "status": "completed"}}},
+        ]
+        return thread, text, frames
+
+    def parse_fixture_turn(self, frames, thread):
+        pipe = io.BytesIO(b"".join(json.dumps(frame).encode() + b"\n" for frame in frames))
+        return _read_fixture_turn(pipe, thread, 4)
+
+    def test_fixture_protocol_output_survives_lost_client_reply_without_duplicate(self):
+        thread, text, frames = self.fixture_frames()
+
+        def provider(session, task):
+            self.send(session, task)
+            # Include a completed item from a different thread to verify it is ignored.
+            foreign = {"method": "item/completed", "params": {
+                "threadId": str(uuid.uuid4()), "turnId": self.turn,
+                "item": {"type": "agentMessage", "text": "not this task"}}}
+            turn, output = self.parse_fixture_turn([foreign, frames[1], frames[0], frames[2]], thread)
+            return CompletedExample(turn, output)
+
+        first = self.connect(provider)
+        token = first.handle({"action": "pair", "code": first.code})["token"]
+        start = self.request("session_example_start", token)
+        first.handle(start)  # Drop the phone-facing reply after the provider returns.
+        first.db.close()
+        restarted = self.connect(provider)
+        receipt = restarted.handle(self.request("session_example_receipt", token))
+        self.assertEqual(receipt, {"session_example_receipt": {
+            "id": self.task, "session_id": self.session,
+            "state": "acknowledged", "simulated_turn_id": self.turn}})
+        self.assertEqual(restarted.handle(self.request("session_example_output", token)),
+                         {"session_example_output": {
+                             "id": self.task, "session_id": self.session, "state": "completed", "text": text}})
+        self.assertEqual(restarted.handle(start), receipt)
+        self.assertEqual(self.sent, [(self.session, self.task)])
+
+    def test_fixture_turn_never_accepts_unconfirmed_wrong_or_approval_frames(self):
+        thread, _, frames = self.fixture_frames()
+        ack, item, done = frames
+        wrong = str(uuid.uuid4())
+        cases = {
+            "wrong rpc": [dict(ack, id=5), item, done],
+            "boolean rpc": [dict(ack, id=True), item, done],
+            "wrong thread": [ack, dict(item, params=dict(item["params"], threadId=wrong)), done],
+            "wrong message turn": [ack, dict(item, params=dict(item["params"], turnId=wrong)), done],
+            "wrong completion turn": [ack, item, dict(done, params=dict(done["params"],
+                turn={"id": wrong, "status": "completed"}))],
+            "failed completion": [ack, item, dict(done, params=dict(done["params"],
+                turn={"id": self.turn, "status": "failed"}))],
+            "two messages": [ack, item, item, done],
+            "approval requested": [ack, {"id": 91, "method": "item/commandExecution/requestApproval"}, item, done],
+            "ack only": [ack],
+            "missing ack": [item, done],
+        }
+        for name, payload in cases.items():
+            with self.subTest(name=name), self.assertRaises(ProbeError):
+                self.parse_fixture_turn(payload, thread)
 
     def test_invalid_completion_output_does_not_render_placeholder_or_replay(self):
         samples = {}
