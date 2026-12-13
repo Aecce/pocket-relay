@@ -1,0 +1,69 @@
+name: One offline Codex empty-session check
+on:
+  push:
+    branches: [prototype/ios15]
+    paths: ['.github/workflows/one-off-offline-codex.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  offline-empty-session:
+    if: github.repository == 'Aecce/pocket-relay' && github.run_attempt == 1 && github.event.before == '33167878695d13bcd603fe63f6c66c525f1faf74'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Verify official release before executing anything
+        shell: bash
+        run: |
+          set -euo pipefail
+          install -d "$RUNNER_TEMP/pocket-relay-offline/pkg"
+          cd "$RUNNER_TEMP/pocket-relay-offline"
+          asset=codex-package-x86_64-unknown-linux-musl.tar.gz
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 210             "https://github.com/openai/codex/releases/download/rust-v0.172.0-alpha.2/$asset" -o "$asset"
+          printf '%s  %s\n' cd756626f89bf80521807c40d543d0b6953fde556195ff115e1b0d08c3df6150 "$asset" | sha256sum --check --strict
+          tar --extract --gzip --file "$asset" --directory pkg --no-same-owner --no-same-permissions
+          test -x pkg/bin/codex
+          sha256sum pkg/bin/codex
+      - name: Require an offline namespace, then run exactly one empty-session probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          cd "$RUNNER_TEMP/pocket-relay-offline"
+          cat > ./probe.py <<'PY'
+          import importlib.util
+          import os
+          import socket
+          import sys
+
+          def require(ok, error):
+              if not ok:
+                  raise SystemExit(error)
+
+          parent_ns, module_path, binary = sys.argv[1:]
+          require(os.readlink("/proc/self/ns/net") != parent_ns, "STOP: no new network namespace")
+          require({name for _, name in socket.if_nameindex()} == {"lo"}, "STOP: non-loopback interface")
+          require(os.getuid() != 0 and not os.getgroups(), "STOP: child privilege was not dropped")
+          require(not os.environ, "STOP: inherited environment")
+          print("OFFLINE_PREFLIGHT_OK", flush=True)
+
+          spec = importlib.util.spec_from_file_location("codex_session_probe", module_path)
+          module = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(module)
+          print("NATIVE_EMPTY_SESSION_ATTEMPT", flush=True)
+          try:
+              module._probe_fresh_empty_thread([binary, "app-server", "--listen", "stdio://"], timeout=25)
+          except module.ProbeError as exc:
+              raise SystemExit(f"EMPTY_SESSION_NOT_VERIFIED: {exc}") from None
+          print("NATIVE_EMPTY_SESSION_VERIFIED: one ephemeral thread, same loaded ID, no turns", flush=True)
+          PY
+          host_netns=$(readlink /proc/self/ns/net)
+          sudo --non-interactive /usr/bin/unshare --net -- \
+            /usr/bin/setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups \
+            --no-new-privs --bounding-set=-all -- \
+            /usr/bin/env -i /usr/bin/python3 -I -B "$PWD/probe.py" "$host_netns" \
+            "$GITHUB_WORKSPACE/bridge/codex_session_probe.py" "$PWD/pkg/bin/codex"
