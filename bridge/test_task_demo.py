@@ -603,21 +603,34 @@ class ExampleDispatchTest(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(ProbeError):
                 self.parse_fixture_turn(payload, thread)
 
-    def test_invalid_completion_output_does_not_render_placeholder_or_replay(self):
+    def test_completed_without_preview_survives_restart_without_replay(self):
         samples = {}
-        demo = self.connect(lambda session, task: CompletedExample(self.send(session, task), samples[task]))
+
+        def provider(session, task):
+            turn_id = self.send(session, task)
+            return CompletedExample(turn_id, samples[task])
+
+        demo = self.connect(provider)
         token = demo.handle({"action": "pair", "code": demo.code})["token"]
-        for value in ("", "x" * 3000, "界" * 400, chr(0xd800)):
-            with self.subTest(value_length=len(value)):
+        for value in (None, "", "x" * 3000, "界" * 400, chr(0xd800)):
+            with self.subTest(sample=type(value).__name__, length=len(value or "")):
                 self.task = str(uuid.uuid4())
                 samples[self.task] = value
                 start = self.request("session_example_start", token)
                 before = len(self.sent)
-                demo.handle(start)
+                demo.handle(start)  # Lose the phone-facing reply.
+                demo.db.close()
+                demo = self.connect(provider)
                 self.assertEqual(demo.handle(self.request("session_example_output", token)), {
                     "session_example_output": {"id": self.task, "session_id": self.session,
-                                               "state": "acknowledged"}})
-                demo.handle(start)
+                                               "state": "completed"}})
+                self.assertEqual(demo.handle(start), {"session_example_receipt": {
+                    "id": self.task, "session_id": self.session,
+                    "state": "acknowledged", "simulated_turn_id": self.turn}})
+                stored = demo.db.execute(
+                    "SELECT completed, output_text FROM example_dispatches WHERE id = ?", (self.task,)
+                ).fetchone()
+                self.assertEqual(stored, (1, None))
                 self.assertEqual(self.sent[before:], [(self.session, self.task)])
 
     def test_legacy_completed_example_keeps_its_existing_output(self):

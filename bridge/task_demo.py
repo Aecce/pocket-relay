@@ -52,9 +52,9 @@ def canonical_id(value):
 
 @dataclass(frozen=True)
 class CompletedExample:
-    """A stand-in explicitly reports completion, not just acceptance."""
+    """A stand-in confirms completion even if no preview is available."""
     turn_id: str
-    text: str
+    text: str | None
 
 
 def bounded_example_output(value):
@@ -304,8 +304,10 @@ class Demo:
             if output:
                 preview = {"id": request_id, "session_id": session_id,
                            "state": "acknowledged" if turn_id else "awaiting_confirmation"}
-                if turn_id and completed and output_text is not None:
-                    preview.update(state="completed", text=output_text)
+                if turn_id and completed:
+                    preview["state"] = "completed"
+                    if output_text is not None:
+                        preview["text"] = output_text
                 return {"session_example_output": preview}
         elif not start:
             return {"error": "unknown_example_receipt"}
@@ -328,7 +330,7 @@ class Demo:
                 with self.db:
                     self.db.execute(
                         "UPDATE example_dispatches SET simulated_turn_id = ?, completed = ?, output_text = ? "
-                        "WHERE id = ?", (turn_id, int(output_text is not None), output_text, request_id))
+                        "WHERE id = ?", (turn_id, int(reported_complete), output_text, request_id))
             else:
                 turn_id = None
         receipt = {"id": request_id, "session_id": session_id,
