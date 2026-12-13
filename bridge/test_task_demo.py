@@ -787,7 +787,17 @@ class TLSSubprocessTest(unittest.TestCase):
     def test_simulator_fixture_loses_submit_reply_and_recovers_same_receipt(self):
         with tempfile.TemporaryDirectory() as directory:
             audit = Path(directory) / "example-audit.txt"
-            _, call, _, code = self.launch("--recovery-audit", str(audit), script=SESSION_FIXTURE)
+            expected_file = Path(directory) / "expected-reply.txt"
+            _, call, _, code = self.launch("--recovery-audit", str(audit),
+                                           "--example-output-file", str(expected_file), script=SESSION_FIXTURE)
+            expected = expected_file.read_text(encoding="ascii")
+            self.assertRegex(expected, r"\APOCKET_RELAY_FIXTURE_REPLY_[0-9a-f]{32}\Z")
+            other_file = Path(directory) / "other-reply.txt"
+            self.launch("--recovery-audit", str(Path(directory) / "other-audit.txt"),
+                        "--example-output-file", str(other_file), script=SESSION_FIXTURE)
+            other = other_file.read_text(encoding="ascii")
+            self.assertRegex(other, r"\APOCKET_RELAY_FIXTURE_REPLY_[0-9a-f]{32}\Z")
+            self.assertNotEqual(expected, other)
             token = call({"action": "pair", "code": code})["token"]
             listing = {"action": "session_examples", "token": token}
             self.assertEqual(call(listing), {"session_ids": []})
@@ -814,8 +824,9 @@ class TLSSubprocessTest(unittest.TestCase):
             self.assertEqual(call(read_output), {"session_example_output": not_done})
             self.assertEqual(call(read_output), {"session_example_output": not_done})
             self.assertEqual(call(read), {"session_example_receipt": receipt})
-            done = dict(not_done, state="completed",
-                        text="Pocket Relay simulated task completed. No Codex request was sent.")
+            done = dict(not_done, state="completed", text=expected)
+            self.assertNotIn(request_id.replace("-", ""), expected)
+            self.assertNotIn(receipt["simulated_turn_id"].replace("-", ""), expected)
             self.assertEqual(call(read_output), {"session_example_output": done})
             self.assertEqual(call(read_output), {"session_example_output": done})
             # A replay of the same ID is normally idempotent. The CI fixture

@@ -14,7 +14,7 @@ from task_demo import EXAMPLE_OUTPUT, Demo, make_certificate, serve
 class RecoveryFixture(Demo):
     """Keep one synthetic task in flight until its progress reader reconnects."""
 
-    def __init__(self, audit, read_examples, read_codex_fixture=None):
+    def __init__(self, audit, read_examples, read_codex_fixture=None, *, example_output=EXAMPLE_OUTPUT):
         self.now = 0
         self.phase = "fresh"
         self.task = None
@@ -22,14 +22,17 @@ class RecoveryFixture(Demo):
         self.audit = audit
         self.example_start_ids = []
         self.example_dispatch_ids = []
+        self.example_turn_id = None
         self.example_receipt_reads = 0
+        self.example_output = example_output
         self.read_codex_fixture = read_codex_fixture
         super().__init__(clock=lambda: self.now, read_examples=read_examples,
                          dispatch_example=self.run_example)
 
     def run_example(self, session, request_id):
         self.example_dispatch_ids.append(request_id)
-        return str(uuid.uuid4())
+        self.example_turn_id = str(uuid.uuid4())
+        return self.example_turn_id
 
     def record(self, action, task):
         # The audit is test-owned and contains only known action labels and synthetic UUIDs.
@@ -69,7 +72,8 @@ class RecoveryFixture(Demo):
                     with self.db:
                         self.db.execute(
                             "UPDATE example_dispatches SET completed = 1, output_text = ? "
-                            "WHERE id = ? AND simulated_turn_id IS NOT NULL", (EXAMPLE_OUTPUT, task)
+                            "WHERE id = ? AND simulated_turn_id = ?",
+                            (self.example_output, task, self.example_turn_id)
                         )
         if action == "start" and payload.get("kind", "demo") == "demo":
             if self.phase == "recovered" and task != self.task and reply.get("target") == "windows":
@@ -150,8 +154,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=48082)
     parser.add_argument("--recovery-audit", type=Path)
+    parser.add_argument("--example-output-file", type=Path,
+                        help="Provide the runner an independent expected synthetic reply.")
     parser.add_argument("--provider", choices=("empty", "rows", "codex-rows", "out-of-scope"))
     args = parser.parse_args()
+    if args.example_output_file is not None and (args.recovery_audit is None or args.provider):
+        parser.error("--example-output-file requires the recovery fixture")
+    if args.example_output_file is not None and args.example_output_file.resolve() == args.recovery_audit.resolve():
+        parser.error("Expected output and recovery audit must use different files")
     if args.provider:
         provider(args.provider)
         return
@@ -182,7 +192,14 @@ def main():
             return read_synthetic("codex", next(codex_modes))
 
         cert, key = make_certificate(folder, "openssl")
-        demo = (RecoveryFixture(args.recovery_audit, read_examples, read_codex_fixture) if args.recovery_audit
+        example_output = EXAMPLE_OUTPUT
+        if args.example_output_file is not None:
+            # Test runner reads the expected value separately from the TLS data path.
+            # The app never receives it as configuration or as part of the request.
+            example_output = f"POCKET_RELAY_FIXTURE_REPLY_{uuid.uuid4().hex}"
+            args.example_output_file.write_text(example_output, encoding="ascii")
+        demo = (RecoveryFixture(args.recovery_audit, read_examples, read_codex_fixture,
+                                example_output=example_output) if args.recovery_audit
                 else Demo(read_examples=read_examples))
         try:
             serve("127.0.0.1", args.port, cert, key, demo)
