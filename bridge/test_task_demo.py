@@ -465,24 +465,31 @@ class ExampleDispatchTest(unittest.TestCase):
         self.assertEqual(self.sent, [(self.session, self.task)])
 
     def test_output_distinguishes_completion_from_ack_and_never_dispatches_on_read(self):
+        unique_output = f'独立模拟回复 "{uuid.uuid4()}"\n继续'
+
         def complete(session, task):
-            return CompletedExample(self.send(session, task))
+            return CompletedExample(self.send(session, task), unique_output)
 
         first = self.connect(complete)
         token = first.handle({"action": "pair", "code": first.code})["token"]
         read = self.request("session_example_output", token)
         self.assertEqual(first.handle(read), {"error": "unknown_example_receipt"})
         self.assertEqual(first.handle(dict(read, path="ignored")), {"error": "invalid_request"})
-        first.handle(self.request("session_example_start", token))
+        start = self.request("session_example_start", token)
+        first.handle(start)  # The client never sees the reply.
+        first.db.close()
         restarted = self.connect(self.send)
+        known = {"session_example_receipt": {"id": self.task, "session_id": self.session,
+                 "state": "acknowledged", "simulated_turn_id": self.turn}}
+        self.assertEqual(restarted.handle(self.request("session_example_receipt", token)), known)
+        self.assertEqual(restarted.handle(start), known)
         pending_id = str(uuid.uuid4())
         restarted.handle(self.request("session_example_start", token, id=pending_id))
         self.assertEqual(restarted.handle(dict(read, id=pending_id)), {
             "session_example_output": {"id": pending_id, "session_id": self.session,
                                        "state": "acknowledged"}})
         expected = {"session_example_output": {"id": self.task, "session_id": self.session,
-                    "state": "completed",
-                    "text": "Pocket Relay simulated task completed. No Codex request was sent."}}
+                    "state": "completed", "text": unique_output}}
         self.assertEqual(restarted.handle(read), expected)
         self.assertEqual(restarted.handle(read), expected)
         self.assertEqual(restarted.handle(dict(read, token="")), {"error": "not_paired"})
@@ -490,6 +497,50 @@ class ExampleDispatchTest(unittest.TestCase):
         new_token = repaired.handle({"action": "pair", "code": repaired.code})["token"]
         self.assertEqual(repaired.handle(dict(read, token=new_token)), {"error": "unknown_example_receipt"})
         self.assertEqual(self.sent, [(self.session, self.task), (self.session, pending_id)])
+
+    def test_invalid_completion_output_does_not_render_placeholder_or_replay(self):
+        samples = {}
+        demo = self.connect(lambda session, task: CompletedExample(self.send(session, task), samples[task]))
+        token = demo.handle({"action": "pair", "code": demo.code})["token"]
+        for value in ("", "x" * 3000, "界" * 400, chr(0xd800)):
+            with self.subTest(value_length=len(value)):
+                self.task = str(uuid.uuid4())
+                samples[self.task] = value
+                start = self.request("session_example_start", token)
+                before = len(self.sent)
+                demo.handle(start)
+                self.assertEqual(demo.handle(self.request("session_example_output", token)), {
+                    "session_example_output": {"id": self.task, "session_id": self.session,
+                                               "state": "acknowledged"}})
+                demo.handle(start)
+                self.assertEqual(self.sent[before:], [(self.session, self.task)])
+
+    def test_legacy_completed_example_keeps_its_existing_output(self):
+        token = "a" * 64
+        old = sqlite3.connect(self.db)
+        with old:
+            old.executescript("""
+                CREATE TABLE pairing (id INTEGER PRIMARY KEY, digest TEXT NOT NULL);
+                CREATE TABLE example_dispatches (
+                    id TEXT PRIMARY KEY, owner_digest TEXT NOT NULL,
+                    session_id TEXT NOT NULL, simulated_turn_id TEXT, completed INTEGER NOT NULL DEFAULT 0);
+            """)
+            digest = hashlib.sha256(token.encode("ascii")).hexdigest()
+            old.execute("INSERT INTO pairing VALUES (1, ?)", (digest,))
+            old.execute("INSERT INTO example_dispatches VALUES (?, ?, ?, ?, 1)",
+                        (self.task, digest, self.session, self.turn))
+            pending = str(uuid.uuid4())
+            old.execute("INSERT INTO example_dispatches VALUES (?, ?, ?, ?, 0)",
+                        (pending, digest, self.session, self.turn))
+        old.close()
+        demo = self.connect(self.send)
+        read = self.request("session_example_output", token)
+        self.assertEqual(demo.handle(read), {"session_example_output": {
+            "id": self.task, "session_id": self.session, "state": "completed",
+            "text": "Pocket Relay simulated task completed. No Codex request was sent."}})
+        self.assertEqual(demo.handle(dict(read, id=pending)), {"session_example_output": {
+            "id": pending, "session_id": self.session, "state": "acknowledged"}})
+        self.assertEqual(self.sent, [])
 
     def test_scoped_receipt_cannot_be_adopted_after_repair_and_extra_inputs_rejected(self):
         first = self.connect(self.send)

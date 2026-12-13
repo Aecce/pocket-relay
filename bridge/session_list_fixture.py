@@ -8,7 +8,7 @@ import tempfile
 import uuid
 
 from codex_session_probe import ProbeError, _probe
-from task_demo import Demo, make_certificate, serve
+from task_demo import EXAMPLE_OUTPUT, Demo, make_certificate, serve
 
 
 class RecoveryFixture(Demo):
@@ -68,8 +68,8 @@ class RecoveryFixture(Demo):
                     # The output route itself remains read-only.
                     with self.db:
                         self.db.execute(
-                            "UPDATE example_dispatches SET completed = 1 "
-                            "WHERE id = ? AND simulated_turn_id IS NOT NULL", (task,)
+                            "UPDATE example_dispatches SET completed = 1, output_text = ? "
+                            "WHERE id = ? AND simulated_turn_id IS NOT NULL", (EXAMPLE_OUTPUT, task)
                         )
         if action == "start" and payload.get("kind", "demo") == "demo":
             if self.phase == "recovered" and task != self.task and reply.get("target") == "windows":

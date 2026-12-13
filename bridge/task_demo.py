@@ -38,6 +38,8 @@ SESSION_EXAMPLE_DETAILS = {
 SESSION_EXAMPLES = tuple(SESSION_EXAMPLE_DETAILS)
 DISPATCH_EXAMPLE = "fixture-session-002"
 DISPATCH_LIMIT = 32
+# Reserve room for receipt metadata and JSON framing in the 4096-byte protocol.
+MAX_EXAMPLE_OUTPUT_JSON = 2048
 EXAMPLE_OUTPUT = "Pocket Relay simulated task completed. No Codex request was sent."
 
 
@@ -52,11 +54,22 @@ def canonical_id(value):
 class CompletedExample:
     """A stand-in explicitly reports completion, not just acceptance."""
     turn_id: str
+    text: str
+
+
+def bounded_example_output(value):
+    if not isinstance(value, str) or not 0 < len(value) <= MAX_EXAMPLE_OUTPUT_JSON:
+        return None
+    try:
+        value.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        return None
+    return value if len(json.dumps(value)) <= MAX_EXAMPLE_OUTPUT_JSON else None
 
 
 def simulate_dispatch(_session, _request_id):
     """Run the fixed local example; no Codex, process, or network."""
-    return CompletedExample(str(uuid.uuid4()))
+    return CompletedExample(str(uuid.uuid4()), EXAMPLE_OUTPUT)
 
 
 def checksum_sample():
@@ -109,10 +122,12 @@ class Demo:
             CREATE TABLE IF NOT EXISTS example_dispatches (
                 id TEXT PRIMARY KEY, owner_digest TEXT NOT NULL,
                 session_id TEXT NOT NULL, simulated_turn_id TEXT,
-                completed INTEGER NOT NULL DEFAULT 0
+                completed INTEGER NOT NULL DEFAULT 0, output_text TEXT
             );
         """)
         with self.db:
+            # Keep legacy ALTERs and output backfill in one transaction.
+            self.db.execute("BEGIN IMMEDIATE")
             columns = {row[1] for row in self.db.execute("PRAGMA table_info(tasks)")}
             if "kind" not in columns:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'demo'")
@@ -125,6 +140,11 @@ class Demo:
             dispatch_columns = {row[1] for row in self.db.execute("PRAGMA table_info(example_dispatches)")}
             if "completed" not in dispatch_columns:
                 self.db.execute("ALTER TABLE example_dispatches ADD COLUMN completed INTEGER NOT NULL DEFAULT 0")
+            if "output_text" not in dispatch_columns:
+                self.db.execute("ALTER TABLE example_dispatches ADD COLUMN output_text TEXT")
+                # Previously marked-completed receipts always rendered the built-in reply.
+                self.db.execute("UPDATE example_dispatches SET output_text = ? WHERE completed = 1",
+                                (EXAMPLE_OUTPUT,))
             if re_pair:
                 self.db.execute("DELETE FROM pairing")
         row = self.db.execute("SELECT digest FROM pairing WHERE id=1").fetchone()
@@ -273,18 +293,19 @@ class Demo:
         # Own this receipt by pairing. Reserve the ID durably before dispatch,
         # so replays after a lost phone reply or uncertain provider never send again.
         row = self.db.execute(
-            "SELECT owner_digest, session_id, simulated_turn_id, completed FROM example_dispatches WHERE id = ?",
+            "SELECT owner_digest, session_id, simulated_turn_id, completed, output_text "
+            "FROM example_dispatches WHERE id = ?",
             (request_id,)
         ).fetchone()
         if row:
             if row[:2] != (self.token_digest, session_id):
                 return {"error": "unknown_example_receipt"}
-            turn_id, completed = row[2:]
+            turn_id, completed, output_text = row[2:]
             if output:
                 preview = {"id": request_id, "session_id": session_id,
                            "state": "acknowledged" if turn_id else "awaiting_confirmation"}
-                if turn_id and completed:
-                    preview.update(state="completed", text=EXAMPLE_OUTPUT)
+                if turn_id and completed and output_text is not None:
+                    preview.update(state="completed", text=output_text)
                 return {"session_example_output": preview}
         elif not start:
             return {"error": "unknown_example_receipt"}
@@ -300,12 +321,14 @@ class Demo:
                 dispatched = self.dispatch_example(session_id, request_id)
             except (OSError, RuntimeError):
                 dispatched = None
-            completed = isinstance(dispatched, CompletedExample)
-            turn_id = dispatched.turn_id if completed else dispatched
+            reported_complete = isinstance(dispatched, CompletedExample)
+            turn_id = dispatched.turn_id if reported_complete else dispatched
+            output_text = bounded_example_output(dispatched.text) if reported_complete else None
             if canonical_id(turn_id):
                 with self.db:
-                    self.db.execute("UPDATE example_dispatches SET simulated_turn_id = ?, completed = ? WHERE id = ?",
-                                    (turn_id, int(completed), request_id))
+                    self.db.execute(
+                        "UPDATE example_dispatches SET simulated_turn_id = ?, completed = ?, output_text = ? "
+                        "WHERE id = ?", (turn_id, int(output_text is not None), output_text, request_id))
             else:
                 turn_id = None
         receipt = {"id": request_id, "session_id": session_id,
