@@ -341,6 +341,22 @@ final class SecureTaskDemoTests: XCTestCase {
         waitForText(reopened, TaskDemoFixture.expectedReply, timeout: 20, element: "demo.example.output")
         XCTAssertEqual(reopened.staticTexts["demo.example.request.id"].label, savedRequest)
         XCTAssertFalse(reopened.buttons["demo.example.dispatch"].exists)
+
+        // XCTest may scroll to an offscreen control when tapping it. Check without a gesture.
+        let receipt = reopened.buttons["demo.example.receipt.read"]
+        let ready = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "exists == true AND enabled == true AND hittable == true"),
+            object: receipt)
+        guard XCTWaiter.wait(for: [ready], timeout: 10) == .completed else {
+            return XCTFail("The original receipt action must be reachable without scrolling")
+        }
+        let frame = receipt.frame
+        let window = reopened.windows.firstMatch
+        XCTAssertTrue(window.exists)
+        XCTAssertGreaterThanOrEqual(frame.width, 44)
+        XCTAssertGreaterThanOrEqual(frame.height, 44)
+        XCTAssertTrue(window.frame.contains(frame))
+        XCTAssertGreaterThan(frame.midY, window.frame.midY, "The action should be below the screen midpoint")
     }
     #endif
 
