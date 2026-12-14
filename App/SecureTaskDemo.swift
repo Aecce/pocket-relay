@@ -123,7 +123,7 @@ private struct DemoExampleDispatchReceipt: Decodable {
                   UUID(uuidString: turn)?.uuidString.lowercased() == turn else { return nil }
             return "模拟任务已接收"
         case "awaiting_confirmation":
-            return simulated_turn_id == nil ? "模拟任务待确认，未重发" : nil
+            return simulated_turn_id == nil ? "桥接已收到提交，尚未确认执行" : nil
         default:
             return nil
         }
