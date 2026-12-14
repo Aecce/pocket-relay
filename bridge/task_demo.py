@@ -112,7 +112,8 @@ def exclusive_directory(directory):
 class Demo:
     def __init__(self, clock=time.monotonic, db_path=":memory:", re_pair=False, *,
                  read_examples=None, read_codex_sessions=None, dispatch_example=simulate_dispatch,
-                 fixture_executor=None, fixture_scope=None, read_fixture_metadata=None):
+                 fixture_executor=None, fixture_scope=None, read_fixture_metadata=None,
+                 confirm_fixture=None):
         # The examples and explicitly enabled real provider are separate routes.
         self.read_examples = read_examples
         self.read_codex_sessions = read_codex_sessions
@@ -124,6 +125,7 @@ class Demo:
         # Injection only; the CLI does not configure this route or a real reader.
         self.fixture_scope = fixture_scope
         self.read_fixture_metadata = read_fixture_metadata
+        self.confirm_fixture = confirm_fixture  # In-process test hook; never set by the CLI.
         self.clock = clock
         self.code = secrets.token_hex(16)
         self.expires = clock() + 600
@@ -135,6 +137,10 @@ class Demo:
             CREATE TABLE IF NOT EXISTS tasks (
                 id TEXT PRIMARY KEY, target TEXT NOT NULL, boot TEXT NOT NULL,
                 started REAL NOT NULL, progress INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE TABLE IF NOT EXISTS scoped_fixture_receipts (
+                id TEXT PRIMARY KEY, owner_digest TEXT NOT NULL,
+                workspace TEXT NOT NULL, session_id TEXT NOT NULL, completed INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS example_dispatches (
                 id TEXT PRIMARY KEY, owner_digest TEXT NOT NULL,
@@ -166,6 +172,50 @@ class Demo:
                 self.db.execute("DELETE FROM pairing")
         row = self.db.execute("SELECT digest FROM pairing WHERE id=1").fetchone()
         self.token_digest = row[0] if row else None
+
+    def check_fixture_scope(self, session_id):
+        scope = self.fixture_scope
+        if (scope is None or self.read_fixture_metadata is None
+                or not same_secret(self.token_digest, scope.pairing_digest)
+                or session_id != scope.session_id):
+            return False
+        try:
+            metadata = self.read_fixture_metadata(scope.workspace_label, scope.session_id)
+        except (ProbeError, OSError, RuntimeError):
+            return False
+        expected = {"workspace": scope.workspace_label, "session_id": scope.session_id}
+        return type(metadata) is dict and metadata == expected
+
+    def confirm_scoped_fixture(self, request_id, session_id):
+        try:
+            if not isinstance(request_id, str) or len(request_id) != 36 or str(uuid.UUID(request_id)) != request_id:
+                return {"error": "invalid_id"}
+        except ValueError:
+            return {"error": "invalid_id"}
+        if not self.check_fixture_scope(session_id):
+            return {"error": "fixture_scope_denied"}
+        scope = self.fixture_scope
+        binding = (self.token_digest, scope.workspace_label, scope.session_id)
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            row = self.db.execute(
+                "SELECT owner_digest, workspace, session_id, completed FROM scoped_fixture_receipts WHERE id = ?",
+                (request_id,)).fetchone()
+            if row:
+                if row[:3] != binding:
+                    return {"error": "fixture_scope_denied"}
+                return {"fixture_state": "complete" if row[3] else "unconfirmed"}
+            if self.db.execute("SELECT count(*) FROM scoped_fixture_receipts").fetchone()[0] >= 32:
+                return {"error": "fixture_receipt_limit"}
+            self.db.execute("INSERT INTO scoped_fixture_receipts VALUES (?, ?, ?, ?, 0)", (request_id, *binding))
+        try:
+            # No path, free-form prompt, or invocation data comes from the client.
+            self.confirm_fixture()
+        except (OSError, RuntimeError):
+            return {"fixture_state": "unconfirmed"}
+        with self.db:
+            self.db.execute("UPDATE scoped_fixture_receipts SET completed = 1 WHERE id = ?", (request_id,))
+        return {"fixture_state": "complete"}
 
     def handle(self, payload):
         if not isinstance(payload, dict):
@@ -213,17 +263,11 @@ class Demo:
         if action == "fixture_scope_check" and self.fixture_scope is not None:
             if keys != {"action", "token", "session_id"}:
                 return {"error": "invalid_request"}
-            scope = self.fixture_scope
-            if (self.read_fixture_metadata is None
-                    or not same_secret(self.token_digest, scope.pairing_digest)
-                    or payload["session_id"] != scope.session_id):
-                return {"fixture_eligible": False}
-            try:
-                metadata = self.read_fixture_metadata(scope.workspace_label, scope.session_id)
-            except (ProbeError, OSError, RuntimeError):
-                return {"fixture_eligible": False}
-            expected = {"workspace": scope.workspace_label, "session_id": scope.session_id}
-            return {"fixture_eligible": type(metadata) is dict and metadata == expected}
+            return {"fixture_eligible": self.check_fixture_scope(payload["session_id"])}
+        if action == "fixture_confirm" and self.confirm_fixture is not None:
+            if keys != {"action", "token", "id", "session_id"}:
+                return {"error": "invalid_request"}
+            return self.confirm_scoped_fixture(payload["id"], payload["session_id"])
         if action == "session_examples" and keys == {"action", "token"}:
             try:
                 entries = self.read_examples() if self.read_examples is not None else list(SESSION_EXAMPLES)
