@@ -151,3 +151,71 @@ jobs:
           name: Simulator-results
           path: dist/UITests.xcresult
           if-no-files-found: ignore
+      - name: Verify recovery after delivered receipt and app exit
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d)"
+          fixture_pid=""
+          gate_pid=""
+          trap 'if [ -n "$fixture_pid" ]; then kill "$fixture_pid" 2>/dev/null || true; fi; if [ -n "$gate_pid" ]; then kill "$gate_pid" 2>/dev/null || true; fi; rm -rf "$work"' EXIT
+          id="$(xcrun simctl list devices booted -j | python3 -c 'import json,sys; print(next(d["udid"] for k,ds in json.load(sys.stdin)["devices"].items() if ".iOS-" in k for d in ds if d["state"] == "Booted" and d["name"].startswith("iPhone")))')"
+          nonce="$(uuidgen | tr '[:upper:]' '[:lower:]')"
+          : > "$work/audit"
+          python3 -u bridge/session_list_fixture.py --port 48083 --recovery-audit "$work/audit" \
+            --example-output-file "$work/expected" --release-example-file "$work/release" > "$work/fixture.log" 2>&1 &
+          fixture_pid=$!
+          for i in {1..40}; do
+            grep -q '^PAIR [0-9a-f]\{32\}$' "$work/fixture.log" && break
+            sleep 0.25
+          done
+          python3 - "$work" "$nonce" <<'PYCONFIG'
+          import json, pathlib, re, sys, uuid
+          work = pathlib.Path(sys.argv[1])
+          nonce = sys.argv[2]
+          if str(uuid.UUID(nonce)) != nonce:
+              raise SystemExit("Invalid simulator test nonce")
+          data = (work / "fixture.log").read_text()
+          pin = re.search(r"(?m)^FINGERPRINT ([0-9a-f]{64})$", data)
+          code = re.search(r"(?m)^PAIR ([0-9a-f]{32})$", data)
+          if not pin or not code or "READY 127.0.0.1:48083" not in data:
+              raise SystemExit("Disposable app-exit fixture failed to start")
+          expected = (work / "expected").read_text(encoding="ascii")
+          if not re.fullmatch(r"POCKET_RELAY_FIXTURE_REPLY_[0-9a-f]{32}", expected):
+              raise SystemExit("Invalid out-of-band synthetic reply")
+          fields = dict(fingerprint=pin[1], code=code[1], expectedReply=expected, ackGateNonce=nonce)
+          pathlib.Path("UITests/TaskDemoFixture.swift").write_text(
+              "enum TaskDemoFixture { " +
+              "; ".join(f"static let {key} = {json.dumps(value)}" for key, value in fields.items()) + " }\n"
+          )
+          PYCONFIG
+          flags='SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) POCKET_RELAY_ACK_GATE'
+          xcodebuild -project PocketRelay.xcodeproj -scheme PocketRelay -destination "id=$id" \
+            -derivedDataPath build/sim-ack-gate "$flags" build-for-testing
+          app_data="$HOME/Library/Developer/CoreSimulator/Devices/$id/data/Containers/Data/Application"
+          python3 bridge/simulator_ack_gate.py "$app_data" "$work/audit" "$work/release" "$nonce" &
+          gate_pid=$!
+          xcodebuild -project PocketRelay.xcodeproj -scheme PocketRelay -destination "id=$id" \
+            -derivedDataPath build/sim-ack-gate -parallel-testing-enabled NO -resultBundlePath dist/AckGate.xcresult \
+            -only-testing:PocketRelayUITests/SecureTaskDemoTests/testRecoversReplyCommittedWhileAppWasTerminated \
+            "$flags" test-without-building
+          wait "$gate_pid"
+          gate_pid=""
+          python3 - "$work/audit" <<'PYAUDIT'
+          import pathlib, sys, uuid
+          events = [line.split() for line in pathlib.Path(sys.argv[1]).read_text(encoding="ascii").splitlines()]
+          if len(events) != 3 or any(len(event) != 2 for event in events):
+              raise SystemExit("Unexpected post-relaunch recovery audit")
+          task = events[0][1]
+          if str(uuid.UUID(task)) != task or sorted(events) != sorted([
+              [action, task] for action in ("example_start", "example_dispatch", "example_committed")
+          ]):
+              raise SystemExit("App reopen changed the task or repeated the dispatch")
+          print("Verified app exit recovery: one start, one dispatch, one durable reply")
+          PYAUDIT
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Simulator-ack-gate-results
+          path: dist/AckGate.xcresult
+          if-no-files-found: ignore
