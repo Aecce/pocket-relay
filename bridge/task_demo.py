@@ -58,6 +58,14 @@ class CompletedExample:
     text: str | None
 
 
+@dataclass(frozen=True)
+class FixtureScope:
+    """Local test configuration. Never inferred from a session list or a request."""
+    pairing_digest: str
+    workspace_label: str
+    session_id: str
+
+
 def bounded_example_output(value):
     if not isinstance(value, str) or not 0 < len(value) <= MAX_EXAMPLE_OUTPUT_JSON:
         return None
@@ -104,7 +112,7 @@ def exclusive_directory(directory):
 class Demo:
     def __init__(self, clock=time.monotonic, db_path=":memory:", re_pair=False, *,
                  read_examples=None, read_codex_sessions=None, dispatch_example=simulate_dispatch,
-                 fixture_executor=None):
+                 fixture_executor=None, fixture_scope=None, read_fixture_metadata=None):
         # The examples and explicitly enabled real provider are separate routes.
         self.read_examples = read_examples
         self.read_codex_sessions = read_codex_sessions
@@ -113,6 +121,9 @@ class Demo:
         # stay on the same owner thread. The CLI never supplies an executor.
         self.fixture_executor = fixture_executor
         self.fixture_inflight = None
+        # Injection only; the CLI does not configure this route or a real reader.
+        self.fixture_scope = fixture_scope
+        self.read_fixture_metadata = read_fixture_metadata
         self.clock = clock
         self.code = secrets.token_hex(16)
         self.expires = clock() + 600
@@ -199,6 +210,20 @@ class Demo:
             except (ProbeError, OSError, RuntimeError):
                 return {"error": "codex_sessions_unavailable"}
             return {"session_ids": entries}
+        if action == "fixture_scope_check" and self.fixture_scope is not None:
+            if keys != {"action", "token", "session_id"}:
+                return {"error": "invalid_request"}
+            scope = self.fixture_scope
+            if (self.read_fixture_metadata is None
+                    or not same_secret(self.token_digest, scope.pairing_digest)
+                    or payload["session_id"] != scope.session_id):
+                return {"fixture_eligible": False}
+            try:
+                metadata = self.read_fixture_metadata(scope.workspace_label, scope.session_id)
+            except (ProbeError, OSError, RuntimeError):
+                return {"fixture_eligible": False}
+            expected = {"workspace": scope.workspace_label, "session_id": scope.session_id}
+            return {"fixture_eligible": type(metadata) is dict and metadata == expected}
         if action == "session_examples" and keys == {"action", "token"}:
             try:
                 entries = self.read_examples() if self.read_examples is not None else list(SESSION_EXAMPLES)
