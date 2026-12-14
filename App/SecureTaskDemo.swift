@@ -136,10 +136,12 @@ private struct DemoExampleOutput: Decodable {
     let state: String
     let text: String?
 
-    func completedText(for requestID: String) -> String? {
-        // Only the paired bridge's bounded text for this completed example may be displayed.
-        guard id == requestID, session_id == "fixture-session-002", state == "completed",
-              let text, !text.isEmpty, text.utf8.count <= 2_048 else { return nil }
+    func matchesCompletion(for requestID: String) -> Bool {
+        id == requestID && session_id == "fixture-session-002" && state == "completed"
+    }
+
+    var boundedPreview: String? {
+        guard let text, !text.isEmpty, text.utf8.count <= 2_048 else { return nil }
         return text
     }
 }
@@ -422,6 +424,7 @@ struct SecureTaskDemoView: View {
     @State private var exampleRequestID: String?
     @State private var exampleDispatchMessage: String?
     @State private var exampleOutput: String?
+    @State private var exampleCompletionLabel: String?
     @State private var confirmExampleDispatch = false
     @State private var sessionError = false
     @State private var codexSessionIDs: [String]?
@@ -731,6 +734,7 @@ struct SecureTaskDemoView: View {
         exampleRequestID = nil
         exampleDispatchMessage = nil
         exampleOutput = nil
+        exampleCompletionLabel = nil
         endpoint = nil
         token = nil
         pairingCode = ""
@@ -1003,7 +1007,7 @@ struct SecureTaskDemoView: View {
                         exampleDispatchMessage = "模拟任务回执无效，未重发"
                         return
                     }
-                    exampleDispatchMessage = label
+                    exampleDispatchMessage = exampleCompletionLabel ?? label
                     if receipt.state == "acknowledged" {
                         await readExampleOutput(id: id, endpoint: endpoint, token: token)
                     }
@@ -1012,7 +1016,7 @@ struct SecureTaskDemoView: View {
             } catch DemoNetworkError.fingerprintMismatch {
                 exampleDispatchMessage = "桥接证书指纹不匹配，已拒绝连接"
             } catch {
-                exampleDispatchMessage = "模拟任务待确认，未重发"
+                exampleDispatchMessage = exampleCompletionLabel ?? "模拟任务待确认，未重发"
             }
         }
     }
@@ -1023,9 +1027,11 @@ struct SecureTaskDemoView: View {
         guard let reply = try? await DemoConnection(endpoint).call(.init(
             action: "session_example_output", token: token, id: id, session_id: "fixture-session-002"
         )), exampleRequestID == id, self.token == token, reply.error == nil,
-            let output = reply.session_example_output?.completedText(for: id) else { return }
-        exampleOutput = output
-        exampleDispatchMessage = "内置模拟任务已完成"
+            let output = reply.session_example_output, output.matchesCompletion(for: id) else { return }
+        if let text = output.boundedPreview { exampleOutput = text }
+        let label = exampleOutput == nil ? "内置模拟任务已完成，暂无可显示回复" : "内置模拟任务已完成"
+        exampleCompletionLabel = label
+        exampleDispatchMessage = label
     }
 
     private func readSessionExamples() {
