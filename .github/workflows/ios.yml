@@ -98,7 +98,7 @@ jobs:
           recovery_audit="$(mktemp)"
           expected_reply="$(mktemp)"
           python3 -u bridge/session_list_fixture.py --recovery-audit "$recovery_audit" \
-            --example-output-file "$expected_reply" > "$demo_log" 2>&1 &
+            --example-output-file "$expected_reply" --delay-example-preview > "$demo_log" 2>&1 &
           demo_pid=$!
           for i in {1..40}; do
             grep -q '^PAIR [0-9a-f]\{32\}$' "$demo_log" && break
@@ -123,7 +123,7 @@ jobs:
           PYTEST
           test_status=0
           xcodebuild -project PocketRelay.xcodeproj -scheme PocketRelay -destination "id=$id" -parallel-testing-enabled NO -resultBundlePath dist/UITests.xcresult \
-            'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) POCKET_RELAY_FRESH_REPLY' test || test_status=$?
+            'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) POCKET_RELAY_FRESH_REPLY POCKET_RELAY_DELAY_PREVIEW' test || test_status=$?
           # Startup lines include disposable pairing material. Print only fixture outcomes.
           grep -E '^FIXTURE_PREVIEW (examples|codex) (empty|rows|codex-rows|out-of-scope) (rows=[0-9]+|error=[A-Za-z -]+)$' "$demo_log" || true
           if [ "$test_status" -ne 0 ]; then exit "$test_status"; fi
