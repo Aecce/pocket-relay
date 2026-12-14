@@ -249,6 +249,16 @@ final class SecureTaskDemoTests: XCTestCase {
         XCTAssertFalse(acknowledgedExample.staticTexts["demo.example.output"].exists)
         acknowledgedExample.terminate()
 
+        #if POCKET_RELAY_DELAY_PREVIEW
+        let restoredWithoutPreview = launch(pin: TaskDemoFixture.fingerprint)
+        waitForText(restoredWithoutPreview, "内置模拟任务已完成，暂无可显示回复", timeout: 20,
+                    element: "demo.example.receipt.status")
+        XCTAssertEqual(restoredWithoutPreview.staticTexts["demo.example.request.id"].label, savedRequest)
+        XCTAssertFalse(restoredWithoutPreview.staticTexts["demo.example.output"].exists)
+        XCTAssertFalse(restoredWithoutPreview.buttons["demo.example.dispatch"].exists)
+        restoredWithoutPreview.terminate()
+        #endif
+
         let recoveredExample = launch(pin: TaskDemoFixture.fingerprint)
         waitForText(recoveredExample, "内置模拟任务已完成", timeout: 20,
                     element: "demo.example.receipt.status")
