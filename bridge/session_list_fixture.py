@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+from threading import Lock
 import time
 import uuid
 
@@ -25,6 +26,7 @@ class RecoveryFixture(Demo):
         self.task = None
         self.cancel_task = None
         self.audit = audit
+        self.audit_lock = Lock()
         self.example_start_ids = []
         self.example_dispatch_ids = []
         self.example_turn_id = None
@@ -57,7 +59,9 @@ class RecoveryFixture(Demo):
 
     def record(self, action, task):
         # The audit is test-owned and contains only known action labels and synthetic UUIDs.
-        with self.audit.open("a", encoding="ascii") as out:
+        # Both the TLS owner and the synthetic worker use this file. Keep
+        # open, append and close together so Windows cannot race EOF seeks.
+        with self.audit_lock, self.audit.open("a", encoding="ascii") as out:
             out.write(f"{action} {task}\n")
 
     def handle(self, payload):
