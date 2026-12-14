@@ -1,5 +1,6 @@
 """Pocket Relay secure LAN demo. Only built-in tasks; no user-provided code or file paths."""
 import argparse
+from concurrent.futures import CancelledError
 from contextlib import contextmanager
 import hashlib
 import hmac
@@ -102,11 +103,16 @@ def exclusive_directory(directory):
 
 class Demo:
     def __init__(self, clock=time.monotonic, db_path=":memory:", re_pair=False, *,
-                 read_examples=None, read_codex_sessions=None, dispatch_example=simulate_dispatch):
+                 read_examples=None, read_codex_sessions=None, dispatch_example=simulate_dispatch,
+                 fixture_executor=None):
         # The examples and explicitly enabled real provider are separate routes.
         self.read_examples = read_examples
         self.read_codex_sessions = read_codex_sessions
         self.dispatch_example = dispatch_example
+        # Opt-in synthetic test only. At most one Future; all receipt writes
+        # stay on the same owner thread. The CLI never supplies an executor.
+        self.fixture_executor = fixture_executor
+        self.fixture_inflight = None
         self.clock = clock
         self.code = secrets.token_hex(16)
         self.expires = clock() + 600
@@ -285,11 +291,37 @@ class Demo:
             return self.event_reply(task, after, stages, target=requested_target)
         return {"error": "invalid_request"}
 
+    def record_example_result(self, request_id, dispatched):
+        reported_complete = isinstance(dispatched, CompletedExample)
+        turn_id = dispatched.turn_id if reported_complete else dispatched
+        output_text = bounded_example_output(dispatched.text) if reported_complete else None
+        if not canonical_id(turn_id):
+            return None
+        with self.db:
+            self.db.execute(
+                "UPDATE example_dispatches SET simulated_turn_id = ?, completed = ?, output_text = ? "
+                "WHERE id = ?", (turn_id, int(reported_complete), output_text, request_id))
+        return turn_id
+
+    def collect_fixture_result(self):
+        if self.fixture_inflight is None:
+            return
+        request_id, future = self.fixture_inflight
+        if not future.done():
+            return
+        try:
+            result = future.result()
+        except (CancelledError, OSError, RuntimeError):
+            result = None
+        self.record_example_result(request_id, result)
+        self.fixture_inflight = None
+
     def example_receipt(self, request_id, session_id, *, start, output=False):
         if not canonical_id(request_id):
             return {"error": "invalid_id"}
         if session_id != DISPATCH_EXAMPLE:
             return {"error": "unknown_session_example"}
+        self.collect_fixture_result()
         # Own this receipt by pairing. Reserve the ID durably before dispatch,
         # so replays after a lost phone reply or uncertain provider never send again.
         row = self.db.execute(
@@ -314,25 +346,28 @@ class Demo:
         else:
             if self.db.execute("SELECT count(*) FROM example_dispatches").fetchone()[0] >= DISPATCH_LIMIT:
                 return {"error": "example_dispatch_limit"}
+            if self.fixture_inflight is not None:
+                return {"error": "example_fixture_busy"}
             with self.db:
                 self.db.execute(
                     "INSERT INTO example_dispatches (id, owner_digest, session_id) VALUES (?, ?, ?)",
                     (request_id, self.token_digest, session_id)
                 )
-            try:
-                dispatched = self.dispatch_example(session_id, request_id)
-            except (OSError, RuntimeError):
-                dispatched = None
-            reported_complete = isinstance(dispatched, CompletedExample)
-            turn_id = dispatched.turn_id if reported_complete else dispatched
-            output_text = bounded_example_output(dispatched.text) if reported_complete else None
-            if canonical_id(turn_id):
-                with self.db:
-                    self.db.execute(
-                        "UPDATE example_dispatches SET simulated_turn_id = ?, completed = ?, output_text = ? "
-                        "WHERE id = ?", (turn_id, int(reported_complete), output_text, request_id))
+            turn_id = None
+            if self.fixture_executor is None:
+                try:
+                    dispatched = self.dispatch_example(session_id, request_id)
+                except (OSError, RuntimeError):
+                    dispatched = None
+                turn_id = self.record_example_result(request_id, dispatched)
             else:
-                turn_id = None
+                try:
+                    future = self.fixture_executor.submit(self.dispatch_example, session_id, request_id)
+                except RuntimeError:
+                    # Preserve the durable receipt without retrying an uncertain dispatch.
+                    pass
+                else:
+                    self.fixture_inflight = (request_id, future)
         receipt = {"id": request_id, "session_id": session_id,
                    "state": "acknowledged" if turn_id else "awaiting_confirmation"}
         if turn_id:
