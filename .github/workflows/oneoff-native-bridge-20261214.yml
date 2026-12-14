@@ -1,0 +1,303 @@
+name: One-off local native bridge proof
+on:
+  push:
+    branches: ['prototype/ios15']
+    paths: ['.github/workflows/oneoff-native-bridge-20261214.yml']
+permissions:
+  contents: read
+jobs:
+  offline-native-bridge:
+    if: github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch and verify pinned release without executing it
+        run: |
+          set -euo pipefail
+          install -d "$RUNNER_TEMP/pocket-relay-bridge-proof/pkg"
+          cd "$RUNNER_TEMP/pocket-relay-bridge-proof"
+          asset=codex-package-x86_64-unknown-linux-musl.tar.gz
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 210 \
+            "https://github.com/openai/codex/releases/download/rust-v0.172.0-alpha.2/$asset" -o "$asset"
+          printf '%s  %s\n' cd756626f89bf80521807c40d543d0b6953fde556195ff115e1b0d08c3df6150 "$asset" | sha256sum --check --strict
+          tar --extract --gzip --file "$asset" --directory pkg --no-same-owner --no-same-permissions
+          printf '%s  %s\n' b8c20a7af7f4608bd02dea61981fa42de10e49101ae19bfa9bff1ed6bc400ec0 pkg/bin/codex | sha256sum --check --strict
+      - name: Send one fixed turn on a loopback-only runner and verify cold restart
+        run: |
+          set -euo pipefail
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          cd "$RUNNER_TEMP/pocket-relay-bridge-proof"
+          cat > ./native_bridge.py <<'PY'
+          from concurrent.futures import ThreadPoolExecutor
+          from contextlib import closing, contextmanager
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          import hashlib
+          import hmac
+          import json
+          import os
+          from pathlib import Path
+          import socket
+          import sqlite3
+          import ssl
+          import subprocess
+          import sys
+          import tempfile
+          from threading import Thread
+          import time
+          import uuid
+          
+          PROMPT = "Reply with POCKET_RELAY_LOCAL_OK."
+          ANSWER = "POCKET_RELAY_LOCAL_OK"
+          MODEL = "mock-model"
+          seen = []
+          
+          def require(ok, error):
+              if not ok:
+                  raise SystemExit(error)
+          
+          class Fixture(BaseHTTPRequestHandler):
+              def log_message(self, *_):
+                  pass
+          
+              def reply(self, status, type_, payload):
+                  self.send_response(status)
+                  self.send_header("Content-Type", type_)
+                  self.send_header("Content-Length", str(len(payload)))
+                  self.end_headers()
+                  self.wfile.write(payload)
+          
+              def do_GET(self):
+                  if self.path == "/v1/models":
+                      self.reply(200, "application/json", json.dumps({"object": "list", "data": [
+                          {"id": MODEL, "object": "model", "created": 0, "owned_by": "fixture"}
+                      ]}).encode())
+                  else:
+                      self.send_error(404)
+          
+              def do_POST(self):
+                  if self.path != "/v1/responses":
+                      self.send_error(404)
+                      return
+                  seen.append(False)
+                  length = int(self.headers.get("Content-Length", 0))
+                  if len(seen) != 1 or not 0 < length < 1048576 or self.headers.get("Authorization"):
+                      print(f"FIXTURE_REFUSED: count={len(seen)} length_ok={0 < length < 1048576} auth_present={bool(self.headers.get('Authorization'))}", flush=True)
+                      self.send_error(400)
+                      return
+                  request = json.loads(self.rfile.read(length))
+                  prompts = []
+                  for item in request.get("input", []):
+                      if item.get("role") != "user":
+                          continue
+                      content = item.get("content", [])
+                      if isinstance(content, str):
+                          prompts.append(content)
+                      elif isinstance(content, list):
+                          prompts.extend(p.get("text") for p in content
+                                         if isinstance(p, dict) and p.get("type") == "input_text")
+                  matches = prompts.count(PROMPT)
+                  # Codex adds its own environment context as a separate message.
+                  model_ok = request.get("model") == MODEL
+                  seen[0] = model_ok and matches == 1
+                  if not seen[0]:
+                      print(f"FIXTURE_REFUSED: model_ok={model_ok} matching_prompts={matches} user_items={len(prompts)}", flush=True)
+                      self.send_error(400)
+                      return
+                  print("ONE_FIXED_PROMPT_RECEIVED", flush=True)
+                  response_id = "resp_fixture"
+                  item = {"type": "message", "role": "assistant", "id": "msg_fixture",
+                          "content": [{"type": "output_text", "text": ANSWER}]}
+                  events = [
+                      {"type": "response.created", "response": {"id": response_id}},
+                      {"type": "response.output_item.done", "item": item},
+                      {"type": "response.completed", "response": {
+                          "id": response_id, "usage": {"input_tokens": 1, "output_tokens": 1,
+                          "total_tokens": 2, "input_tokens_details": None, "output_tokens_details": None}
+                      }},
+                  ]
+                  stream = "".join("event: " + e["type"] + "\ndata: " + json.dumps(e) + "\n\n"
+                                   for e in events)
+                  self.reply(200, "text/event-stream", stream.encode())
+          
+          
+          mode, parent_ns, bridge_dir, binary, *args = sys.argv[1:]
+          require(os.readlink("/proc/self/ns/net") != parent_ns, "STOP: no new network namespace")
+          require({name for _, name in socket.if_nameindex()} == {"lo"}, "STOP: non-loopback interface")
+          require(os.getuid() != 0 and not os.getgroups(), "STOP: child privilege not dropped")
+          require(dict(os.environ) == {"LC_ALL": "C"}, "STOP: inherited environment")
+          sys.path.insert(0, bridge_dir)
+          import codex_session_probe as probe
+          from task_demo import (CompletedExample, Demo, DISPATCH_EXAMPLE,
+                                 _serve_connections, make_certificate)
+          
+          def run_bridge(root, port, label):
+              home, profile, workspace, temp = [root / d for d in ("home", "profile", "work", "tmp")]
+          
+              def dialogue(proc, workspace):
+                  sid = probe._create_and_verify_empty_thread(proc, workspace)
+                  probe._send(proc.stdin, {"id": 4, "method": "turn/start", "params": {
+                      "threadId": sid, "input": [{"type": "text", "text": PROMPT, "text_elements": []}]
+                  }})
+                  turn, text = probe._read_fixture_turn(proc.stdout, sid, 4)
+                  if text != ANSWER:
+                      raise probe.ProbeError("Native output does not match the local fixture")
+                  print("NATIVE_TURN_CORRELATED", flush=True)
+                  return CompletedExample(turn, text)
+          
+              def dispatch(_session, _receipt):
+                  if label != "first":
+                      # A retry is a test failure, and must not start a second native process.
+                      (root / "unexpected-dispatch").touch()
+                      return None
+                  try:
+                      with (root / "native-dispatch-once").open("x"):
+                          pass
+                  except FileExistsError:
+                      (root / "unexpected-dispatch").touch()
+                      return None
+                  try:
+                      return probe._probe([binary, "app-server", "--listen", "stdio://"], workspace,
+                                          timeout=35, exchange_fn=dialogue,
+                                          env={"HOME": str(home), "CODEX_HOME": str(profile),
+                                               "XDG_CONFIG_HOME": str(home), "XDG_DATA_HOME": str(home),
+                                               "PATH": os.defpath, "TMPDIR": str(temp), "LC_ALL": "C"})
+                  except probe.ProbeError as error:
+                      print(f"NATIVE_PROBE_FAILED: {error}", flush=True)
+                      return None
+          
+              server_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+              server_tls.minimum_version = ssl.TLSVersion.TLSv1_2
+              server_tls.load_cert_chain(root / "demo-cert.pem", root / "demo-key.pem")
+              with ThreadPoolExecutor(max_workers=1) as worker, socket.socket() as listener:
+                  bridge = Demo(db_path=root / "receipts.db", dispatch_example=dispatch, fixture_executor=worker)
+                  try:
+                      listener.bind(("127.0.0.1", 0))
+                      listener.listen(8)
+                      ready = root / (label + ".ready")
+                      tmp = ready.with_suffix(".tmp")
+                      tmp.write_text(json.dumps({"port": listener.getsockname()[1], "code": bridge.code}))
+                      tmp.replace(ready)
+                      _serve_connections(listener, server_tls, bridge)
+                  finally:
+                      bridge.db.close()
+          
+          
+          @contextmanager
+          def bridge_process(root, provider_port, label):
+              command = [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "bridge",
+                         parent_ns, bridge_dir, binary, str(root), str(provider_port), label]
+              proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, env={"LC_ALL": "C"})
+              try:
+                  ready = root / (label + ".ready")
+                  deadline = time.monotonic() + 7
+                  while not ready.is_file() and proc.poll() is None and time.monotonic() < deadline:
+                      time.sleep(0.02)
+                  require(ready.is_file(), "Bridge did not start")
+                  yield proc, json.loads(ready.read_text())
+              finally:
+                  if proc.poll() is None:
+                      proc.terminate()
+                  try:
+                      proc.wait(timeout=5)
+                  except subprocess.TimeoutExpired:
+                      proc.kill()
+                      proc.wait(timeout=5)
+          
+          
+          def main():
+              with tempfile.TemporaryDirectory(prefix="pocket-relay-native-bridge-") as name:
+                  root = Path(name)
+                  home, profile, workspace, temp = [root / d for d in ("home", "profile", "work", "tmp")]
+                  for f in (home, profile, workspace, temp):
+                      f.mkdir()
+                  cert, _ = make_certificate(root, "/usr/bin/openssl")
+                  pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
+                  context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                  context.minimum_version = ssl.TLSVersion.TLSv1_2
+                  context.check_hostname = False
+                  context.verify_mode = ssl.CERT_NONE  # Exact pin checked before credentials.
+          
+                  def call(ready, payload):
+                      with socket.create_connection(("127.0.0.1", ready["port"]), timeout=5) as raw:
+                          with context.wrap_socket(raw, server_hostname="localhost") as secure:
+                              actual = hashlib.sha256(secure.getpeercert(binary_form=True)).hexdigest()
+                              require(hmac.compare_digest(actual, pin), "Bridge certificate changed")
+                              secure.sendall(json.dumps(payload).encode() + b"\n")
+                              with secure.makefile("rb") as reply:
+                                  return json.loads(reply.readline(4096))
+          
+                  with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
+                      port = server.server_address[1]
+                      (profile / "config.toml").write_text(
+                          'model = "mock-model"\napproval_policy = "never"\nsandbox_mode = "read-only"\n'
+                          'model_provider = "fixture"\n[model_providers.fixture]\nname = "Local fixture"\n'
+                          f'base_url = "http://127.0.0.1:{port}/v1"\nwire_api = "responses"\n'
+                          'request_max_retries = 0\nstream_max_retries = 0\n', encoding="utf-8")
+                      t = Thread(target=server.serve_forever, daemon=True)
+                      t.start()
+                      print("LOOPBACK_ONLY_PREFLIGHT_OK", flush=True)
+                      try:
+                          task = str(uuid.uuid4())
+                          with bridge_process(root, port, "first") as (first, ready):
+                              first_pid = first.pid
+                              token = call(ready, {"action": "pair", "code": ready["code"]})["token"]
+                              fields = {"id": task, "session_id": DISPATCH_EXAMPLE}
+                              payload = dict(fields, token=token, action="session_example_start")
+                              pending = {"session_example_receipt":
+                                         dict(fields, state="awaiting_confirmation")}
+                              require(call(ready, payload) == pending, "Missing first task reservation")
+                              # No TLS requests between submit and shutting down the first process.
+                              deadline = time.monotonic() + 40
+                              uri = (root / "receipts.db").as_uri() + "?mode=ro"
+                              with closing(sqlite3.connect(uri, uri=True, timeout=2)) as observer:
+                                  while True:
+                                      row = observer.execute(
+                                          "SELECT simulated_turn_id, completed, output_text "
+                                          "FROM example_dispatches WHERE id=?", (task,)).fetchone()
+                                      if (row and row[1]) or time.monotonic() >= deadline or first.poll() is not None:
+                                          break
+                                      time.sleep(0.03)
+                              require(row and row[1:] == (1, ANSWER) and probe._turn_uuid(row[0]),
+                                      "Native reply was not durably stored during disconnect")
+                              turn = row[0]
+                              require(seen == [True], "Wrong count of local provider requests")
+                              print("NATIVE_REPLY_COMMITTED_WITHOUT_CLIENT", flush=True)
+                          require(first.poll() is not None, "First bridge still running")
+          
+                          with bridge_process(root, port, "second") as (second, ready):
+                              require(second.pid != first_pid, "Bridge process identity did not change")
+                              expected = {"session_example_receipt":
+                                          dict(fields, state="acknowledged", simulated_turn_id=turn)}
+                              require(call(ready, dict(payload, action="session_example_receipt")) == expected,
+                                      "Original receipt or turn missing after restart")
+                              require(call(ready, dict(payload, action="session_example_output")) ==
+                                      {"session_example_output": dict(fields, state="completed", text=ANSWER)},
+                                      "Original reply missing after restart")
+                              require(call(ready, payload) == expected, "Duplicate start did not reuse receipt")
+                          require(not (root / "unexpected-dispatch").exists() and seen == [True],
+                                  "Unexpected second dispatch")
+                          print("NATIVE_BRIDGE_COLD_RESTART_OK: one local POST, same receipt, turn and reply",
+                                flush=True)
+                      finally:
+                          server.shutdown()
+                          t.join(timeout=3)
+          
+          
+          if mode == "bridge":
+              run_bridge(Path(args[0]), int(args[1]), args[2])
+          elif mode == "run":
+              main()
+          else:
+              raise SystemExit("Unknown test mode")
+          PY
+          host_netns=$(readlink /proc/self/ns/net)
+          sudo --non-interactive /usr/bin/unshare --net -- /bin/bash -c '
+            set -euo pipefail
+            /usr/sbin/ip link set lo up
+            exec /usr/bin/setpriv --reuid "$1" --regid "$2" --clear-groups --no-new-privs --bounding-set=-all -- \
+              /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B "$3" run "$4" "$5" "$6"
+          ' pocket-relay "$(id -u)" "$(id -g)" "$PWD/native_bridge.py" "$host_netns" \
+            "$GITHUB_WORKSPACE/bridge" "$PWD/pkg/bin/codex"
