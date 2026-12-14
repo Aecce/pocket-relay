@@ -275,6 +275,75 @@ final class SecureTaskDemoTests: XCTestCase {
         XCTAssertFalse(recoveredExample.buttons["demo.example.dispatch"].exists)
     }
 
+    #if POCKET_RELAY_ACK_GATE
+    func testRecoversReplyCommittedWhileAppWasTerminated() throws {
+        let app = launch(pin: TaskDemoFixture.fingerprint, reset: true, port: "48083")
+        app.buttons["demo.pair"].tap()
+        waitForText(app, "已配对")
+        app.buttons["demo.sessions.open"].tap()
+        XCTAssertTrue(app.staticTexts["demo.sessions.empty"].waitForExistence(timeout: 20))
+        app.buttons["demo.sessions.close"].tap()
+        let list = app.buttons["demo.sessions.open"]
+        let canReopen = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"),
+                                                   object: list)
+        guard XCTWaiter.wait(for: [canReopen], timeout: 15) == .completed else {
+            return XCTFail("Sample session list did not become tappable")
+        }
+        list.tap()
+        let row = app.buttons["demo.sessions.row.fixture-session-002"]
+        XCTAssertTrue(row.waitForExistence(timeout: 20))
+        row.tap()
+        let dispatch = app.buttons["demo.example.dispatch"]
+        XCTAssertTrue(dispatch.waitForExistence(timeout: 12))
+        dispatch.tap()
+        app.buttons["确认提交内置模拟任务"].tap()
+        let status = app.staticTexts["demo.example.receipt.status"]
+        let pending = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "label == %@", "模拟任务待确认，未重发"), object: status)
+        guard XCTWaiter.wait(for: [pending], timeout: 20) == .completed else {
+            return XCTFail("The pending receipt was not displayed")
+        }
+        let request = app.staticTexts["demo.example.request.id"]
+        let prefix = "模拟提交编号："
+        guard request.exists, request.label.hasPrefix(prefix) else {
+            return XCTFail("The pending receipt had no saved request ID")
+        }
+        let savedRequest = request.label
+        let task = String(savedRequest.dropFirst(prefix.count))
+        guard UUID(uuidString: task)?.uuidString.lowercased() == task else {
+            return XCTFail("The saved request did not use a canonical task ID")
+        }
+        XCTAssertFalse(app.staticTexts["demo.example.output"].exists)
+        app.terminate()
+        guard app.wait(for: .notRunning, timeout: 8) else {
+            return XCTFail("The app did not terminate before the provider was released")
+        }
+
+        let temp = FileManager.default.temporaryDirectory
+        let stem = "pocket-relay-ack-\(TaskDemoFixture.ackGateNonce)"
+        let terminated = temp.appendingPathComponent(stem + ".terminated")
+        let committed = temp.appendingPathComponent(stem + ".committed")
+        defer {
+            try? FileManager.default.removeItem(at: terminated)
+            try? FileManager.default.removeItem(at: committed)
+        }
+        try task.write(to: terminated, atomically: true, encoding: .ascii)
+        let saved = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            (try? String(contentsOf: committed, encoding: .ascii)) == task
+        }, object: nil)
+        guard XCTWaiter.wait(for: [saved], timeout: 20) == .completed else {
+            return XCTFail("The bridge did not confirm commit while the app was terminated")
+        }
+
+        let reopened = launch(pin: TaskDemoFixture.fingerprint, port: "48083")
+        XCTAssertFalse(reopened.buttons["demo.pair"].exists)
+        waitForText(reopened, "内置模拟任务已完成", timeout: 20, element: "demo.example.receipt.status")
+        waitForText(reopened, TaskDemoFixture.expectedReply, timeout: 20, element: "demo.example.output")
+        XCTAssertEqual(reopened.staticTexts["demo.example.request.id"].label, savedRequest)
+        XCTAssertFalse(reopened.buttons["demo.example.dispatch"].exists)
+    }
+    #endif
+
     func testPairingExplainsWhichInputNeedsCorrection() {
         let pin = String(repeating: "a", count: 64)
         let cases = [
