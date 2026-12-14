@@ -539,6 +539,27 @@ struct SecureTaskDemoView: View {
                     .padding(.horizontal)
             }
         }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if storageAvailable, token != nil, let id = exampleRequestID {
+                Button {
+                    fetchExampleDispatch(id: id, start: false)
+                } label: {
+                    Text("读取原模拟任务回执")
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal)
+                        .padding(.vertical, 8)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundColor(.accentColor)
+                .disabled(busy)
+                .accessibilityIdentifier("demo.example.receipt.read")
+                .padding(.horizontal, 16)
+                .padding(.vertical, 4)
+                .background(.regularMaterial)
+            }
+        }
         .onDisappear { pairingConnection?.cancelBeforeSend() }
         .navigationTitle("加密任务演示")
         .sheet(isPresented: $showRecentReceipts) {
@@ -956,8 +977,6 @@ struct SecureTaskDemoView: View {
         if let id = exampleRequestID {
             Text("模拟提交编号：\(id)").font(.caption)
                 .accessibilityIdentifier("demo.example.request.id")
-            Button("读取原模拟任务回执") { fetchExampleDispatch(id: id, start: false) }
-                .accessibilityIdentifier("demo.example.receipt.read")
         }
         if let exampleDispatchMessage {
             Text(exampleDispatchMessage).foregroundColor(.secondary)
