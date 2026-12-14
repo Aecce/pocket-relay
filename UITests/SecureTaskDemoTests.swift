@@ -299,7 +299,7 @@ final class SecureTaskDemoTests: XCTestCase {
         app.buttons["确认提交内置模拟任务"].tap()
         let status = app.staticTexts["demo.example.receipt.status"]
         let pending = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "label == %@", "模拟任务待确认，未重发"), object: status)
+            predicate: NSPredicate(format: "label == %@", "桥接已收到提交，尚未确认执行"), object: status)
         guard XCTWaiter.wait(for: [pending], timeout: 20) == .completed else {
             return XCTFail("The pending receipt was not displayed")
         }
