@@ -10,25 +10,63 @@ import shutil
 import socket
 import sqlite3
 import ssl
+import sys
 import tempfile
 import threading
 import time
 import unittest
 import uuid
 
+from codex_session_probe import _probe, _read_phased_fixture_turn
 from task_demo import CompletedExample, Demo, DISPATCH_EXAMPLE, _serve_connections, make_certificate
+
+
+# The peer reads only test-owned fixture files in the disposable workdir.
+# It has no instructions or executable paths from the TLS client.
+_PIPE_PEER = r"""
+import sys
+import time
+from pathlib import Path
+
+sys.stdout.buffer.write(Path("early.jsonl").read_bytes())
+sys.stdout.buffer.flush()
+Path("early-flushed").touch()
+deadline = time.monotonic() + 10
+while not Path("release-peer").is_file():
+    if time.monotonic() >= deadline:
+        raise SystemExit(1)
+    time.sleep(0.01)
+sys.stdout.buffer.write(Path("late.jsonl").read_bytes())
+sys.stdout.buffer.flush()
+"""
 
 
 class HeldFixtureTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("openssl"), "OpenSSL not installed")
     def test_tls_recovers_pending_then_idle_commit_survives_restart(self):
+        self._exercise_idle_restart(use_pipes=False)
+
+    @unittest.skipUnless(shutil.which("openssl"), "OpenSSL not installed")
+    def test_tls_recovers_original_pipe_reply_after_idle_commit_and_restart(self):
+        self._exercise_idle_restart(use_pipes=True)
+
+    def _exercise_idle_restart(self, *, use_pipes):
         entered, release = threading.Event(), threading.Event()
+        processes = []
         task, turn = str(uuid.uuid4()), str(uuid.uuid4())
         reply_text = "模拟原回复 " + uuid.uuid4().hex
         calls = []
 
         def provider(session, request_id):
             calls.append((session, request_id))
+            if use_pipes:
+                def read_reply(proc, _workspace):
+                    processes.append(proc)
+                    return _read_phased_fixture_turn(proc.stdout, thread_id, 9)
+
+                result = _probe([sys.executable, "-I", "-u", "-c", _PIPE_PEER], folder,
+                                timeout=12, exchange_fn=read_reply)
+                return CompletedExample(*result)
             entered.set()
             if not release.wait(10):
                 raise RuntimeError("test never released provider")
@@ -38,7 +76,37 @@ class HeldFixtureTest(unittest.TestCase):
                 ThreadPoolExecutor(max_workers=1) as server, \
                 ThreadPoolExecutor(max_workers=1) as worker, \
                 socket.socket() as listener:
-            cert, key = make_certificate(Path(directory), "openssl")
+            folder = Path(directory).resolve()
+            thread_id, other_thread = str(uuid.uuid4()), str(uuid.uuid4())
+
+            def fixture_message(scope, phase, body):
+                item = {"type": "agentMessage", "phase": phase, "text": body}
+                return {"method": "item/completed",
+                        "params": {"threadId": scope, "turnId": turn, "item": item}}
+
+            def seed_frames(filename, frames):
+                (folder / filename).write_text(
+                    "".join(json.dumps(frame) + "\n" for frame in frames), encoding="ascii")
+
+            if use_pipes:
+                seed_frames("early.jsonl", [
+                    {"id": 9, "result": {"turn": {"id": turn}}},
+                    fixture_message(thread_id, "commentary", "not the reply"),
+                    fixture_message(other_thread, "final_answer", "not this thread"),
+                ])
+                seed_frames("late.jsonl", [
+                    fixture_message(thread_id, "final_answer", reply_text),
+                    {"method": "turn/completed", "params": {
+                        "threadId": thread_id, "turn": {"id": turn, "status": "completed"}
+                    }},
+                ])
+
+            def release_provider():
+                release.set()
+                if use_pipes:
+                    (folder / "release-peer").touch()
+
+            cert, key = make_certificate(folder, "openssl")
             fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
             tls_server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             tls_server.load_cert_chain(cert, key)
@@ -80,7 +148,15 @@ class HeldFixtureTest(unittest.TestCase):
 
                 pending = {"id": task, "session_id": DISPATCH_EXAMPLE, "state": "awaiting_confirmation"}
                 self.assertEqual(request("start"), {"session_example_receipt": pending})
-                self.assertTrue(entered.wait(2))
+                if use_pipes:
+                    marker = folder / "early-flushed"
+                    deadline = time.monotonic() + 4
+                    while not marker.is_file() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertTrue(marker.is_file(), "peer never flushed its acknowledgement")
+                    self.assertFalse((folder / "release-peer").exists())
+                else:
+                    self.assertTrue(entered.wait(2))
                 self.assertFalse(release.is_set())
                 self.assertEqual(request("receipt"), {"session_example_receipt": pending})
                 self.assertEqual(request("output"), {"session_example_output": pending})
@@ -92,7 +168,7 @@ class HeldFixtureTest(unittest.TestCase):
 
                 # No TLS exchanges from here through owner shutdown: observe
                 # the committed row with an independent, read-only connection.
-                release.set()
+                release_provider()
                 deadline = time.monotonic() + 3
                 with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as observer:
                     while True:
@@ -128,12 +204,17 @@ class HeldFixtureTest(unittest.TestCase):
                         self.assertEqual(request("receipt"), expected_receipt)
                         self.assertEqual(request("start"), expected_receipt)
                         self.assertEqual(calls, [(DISPATCH_EXAMPLE, task)])
+                        if use_pipes:
+                            self.assertEqual(len(processes), 1)
+                            self.assertIsNotNone(processes[0].poll())
+                            self.assertTrue(processes[0].stdin.closed)
+                            self.assertTrue(processes[0].stdout.closed)
                     finally:
                         stop.set()
                         serving.result(timeout=4)
 
             finally:
-                release.set()
+                release_provider()
                 stop.set()
                 serving.result(timeout=4)
 
