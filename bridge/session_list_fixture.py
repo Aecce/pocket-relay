@@ -1,21 +1,25 @@
 """Disposable loopback-only bridge for tests; spawns only this synthetic provider."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from itertools import chain, repeat
 import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 import uuid
 
 from codex_session_probe import ProbeError, _probe
-from task_demo import EXAMPLE_OUTPUT, Demo, make_certificate, serve
+from task_demo import CompletedExample, EXAMPLE_OUTPUT, Demo, make_certificate, serve
 
 
 class RecoveryFixture(Demo):
     """Keep one synthetic task in flight until its progress reader reconnects."""
 
     def __init__(self, audit, read_examples, read_codex_fixture=None, *,
-                 example_output=EXAMPLE_OUTPUT, delay_example_preview=False):
+                 example_output=EXAMPLE_OUTPUT, delay_example_preview=False,
+                 release_example=None, fixture_executor=None):
         self.now = 0
         self.phase = "fresh"
         self.task = None
@@ -28,13 +32,28 @@ class RecoveryFixture(Demo):
         self.example_output = example_output
         self.delay_example_preview = delay_example_preview
         self.read_codex_fixture = read_codex_fixture
+        self.release_example = release_example
         super().__init__(clock=lambda: self.now, read_examples=read_examples,
-                         dispatch_example=self.run_example)
+                         dispatch_example=self.run_example, fixture_executor=fixture_executor)
 
     def run_example(self, session, request_id):
         self.example_dispatch_ids.append(request_id)
         self.example_turn_id = str(uuid.uuid4())
-        return self.example_turn_id
+        if self.release_example is None:
+            return self.example_turn_id
+        self.record("example_dispatch", request_id)
+        deadline = time.monotonic() + 120
+        while not self.release_example.is_file():
+            if time.monotonic() >= deadline:
+                raise RuntimeError("test did not release the synthetic reply")
+            time.sleep(0.05)
+        return CompletedExample(self.example_turn_id, self.example_output)
+
+    def record_example_result(self, request_id, dispatched):
+        turn = super().record_example_result(request_id, dispatched)
+        if self.release_example is not None and isinstance(dispatched, CompletedExample) and turn:
+            self.record("example_committed", request_id)
+        return turn
 
     def record(self, action, task):
         # The audit is test-owned and contains only known action labels and synthetic UUIDs.
@@ -58,14 +77,20 @@ class RecoveryFixture(Demo):
         action, task = payload.get("action"), payload.get("id")
         if action == "session_example_start":
             self.example_start_ids.append(task)
+            if self.release_example is not None:
+                self.record("example_start", task)
+                return reply
             # Lose the app's reply only after the bridge has recorded the synthetic turn.
             raise ConnectionAbortedError("synthetic example acknowledgement lost")
         if action in ("session_example_receipt", "session_example_output"):
             # A recovered receipt is the UI test's proof of exactly one confirmed
             # start and one stand-in invocation, including across reconnect.
             # Keep the existing legacy task/cancel audit file unchanged.
-            if self.example_start_ids != [task] or self.example_dispatch_ids != [task]:
+            allowed_dispatches = ([], [task]) if self.release_example is not None else ([task],)
+            if self.example_start_ids != [task] or self.example_dispatch_ids not in allowed_dispatches:
                 return {"error": "synthetic_duplicate_or_mismatched_example_dispatch"}
+            if self.release_example is not None:
+                return reply
             if action == "session_example_receipt":
                 self.example_receipt_reads += 1
                 read_count = self.example_receipt_reads
@@ -162,8 +187,18 @@ def main():
                         help="Provide the runner an independent expected synthetic reply.")
     parser.add_argument("--delay-example-preview", action="store_true",
                         help="Publish completion on receipt read two, and preview on read three.")
+    parser.add_argument("--release-example-file", type=Path,
+                        help="Return the pending ack; wait for this runner-owned file before completing.")
     parser.add_argument("--provider", choices=("empty", "rows", "codex-rows", "out-of-scope"))
     args = parser.parse_args()
+    if args.release_example_file is not None:
+        if args.recovery_audit is None or args.provider or args.delay_example_preview:
+            parser.error("--release-example-file requires exclusive use of the recovery fixture")
+        paths = [p.resolve() for p in
+                 (args.release_example_file, args.recovery_audit, args.example_output_file)
+                 if p is not None]
+        if len(paths) != len(set(paths)) or args.release_example_file.exists():
+            parser.error("Release file must be absent and distinct from output and audit files")
     if args.delay_example_preview and (args.recovery_audit is None or args.provider):
         parser.error("--delay-example-preview requires the recovery fixture")
     if args.example_output_file is not None and (args.recovery_audit is None or args.provider):
@@ -173,7 +208,10 @@ def main():
     if args.provider:
         provider(args.provider)
         return
-    with tempfile.TemporaryDirectory(prefix="pocket-list-fixture-") as directory:
+    with ExitStack() as stack:
+        directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="pocket-list-fixture-"))
+        executor = (stack.enter_context(ThreadPoolExecutor(max_workers=1))
+                    if args.release_example_file is not None else None)
         folder = Path(directory).resolve()
         workspace = folder / "workspace"
         workspace.mkdir()
@@ -208,7 +246,9 @@ def main():
             args.example_output_file.write_text(example_output, encoding="ascii")
         demo = (RecoveryFixture(args.recovery_audit, read_examples, read_codex_fixture,
                                 example_output=example_output,
-                                delay_example_preview=args.delay_example_preview) if args.recovery_audit
+                                delay_example_preview=args.delay_example_preview,
+                                release_example=args.release_example_file,
+                                fixture_executor=executor) if args.recovery_audit
                 else Demo(read_examples=read_examples))
         try:
             serve("127.0.0.1", args.port, cert, key, demo)
