@@ -83,3 +83,57 @@ class FixtureConfirmTests(unittest.TestCase):
         self.bind()
         self.assertEqual(self.confirm(), {"error": "fixture_scope_denied"})
         self.callback.assert_called_once_with()
+
+    def test_hard_stop_windows_leave_same_unconfirmed_receipt_without_redispatch(self):
+        class BridgeStopped(BaseException):
+            pass
+
+        class StopAfterCommit:
+            def __init__(self, connection):
+                self.connection = connection
+
+            def __getattr__(self, name):
+                return getattr(self.connection, name)
+
+            def __enter__(self):
+                self.connection.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                result = self.connection.__exit__(*exc)
+                if exc[0] is None:
+                    raise BridgeStopped()
+                return result
+
+        for point, count in (("before_callback", 0), ("after_effect", 1)):
+            with self.subTest(point=point):
+                self.path = self.path.with_name(point + ".sqlite3")
+                marker = self.path.with_suffix(".effects")
+                self.bridge = self.open()
+                self.token = self.pair()
+                self.bind()
+
+                def effect():
+                    with marker.open("ab") as output:
+                        output.write(b"1")
+                    raise BridgeStopped()
+
+                self.bridge.confirm_fixture = effect
+                original = self.bridge.db
+                if count == 0:
+                    self.bridge.db = StopAfterCommit(original)
+                try:
+                    with self.assertRaises(BridgeStopped):
+                        self.confirm()
+                finally:
+                    original.close()
+
+                def effect_count():
+                    return len(marker.read_bytes()) if marker.exists() else 0
+
+                self.assertEqual(effect_count(), count)
+                self.bridge = self.open()
+                self.bind()
+                self.bridge.confirm_fixture = effect
+                self.assertEqual(self.confirm(), {"fixture_state": "unconfirmed"})
+                self.assertEqual(effect_count(), count)
