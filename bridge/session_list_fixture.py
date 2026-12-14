@@ -14,7 +14,8 @@ from task_demo import EXAMPLE_OUTPUT, Demo, make_certificate, serve
 class RecoveryFixture(Demo):
     """Keep one synthetic task in flight until its progress reader reconnects."""
 
-    def __init__(self, audit, read_examples, read_codex_fixture=None, *, example_output=EXAMPLE_OUTPUT):
+    def __init__(self, audit, read_examples, read_codex_fixture=None, *,
+                 example_output=EXAMPLE_OUTPUT, delay_example_preview=False):
         self.now = 0
         self.phase = "fresh"
         self.task = None
@@ -25,6 +26,7 @@ class RecoveryFixture(Demo):
         self.example_turn_id = None
         self.example_receipt_reads = 0
         self.example_output = example_output
+        self.delay_example_preview = delay_example_preview
         self.read_codex_fixture = read_codex_fixture
         super().__init__(clock=lambda: self.now, read_examples=read_examples,
                          dispatch_example=self.run_example)
@@ -66,14 +68,16 @@ class RecoveryFixture(Demo):
                 return {"error": "synthetic_duplicate_or_mismatched_example_dispatch"}
             if action == "session_example_receipt":
                 self.example_receipt_reads += 1
-                if self.example_receipt_reads == 2:
-                    # Deterministic test-only transition for the same turn.
+                read_count = self.example_receipt_reads
+                if read_count == 2 or (self.delay_example_preview and read_count == 3):
+                    # Optional UI test profile: completion becomes visible before preview.
                     # The output route itself remains read-only.
+                    text = None if self.delay_example_preview and read_count == 2 else self.example_output
                     with self.db:
                         self.db.execute(
                             "UPDATE example_dispatches SET completed = 1, output_text = ? "
                             "WHERE id = ? AND simulated_turn_id = ?",
-                            (self.example_output, task, self.example_turn_id)
+                            (text, task, self.example_turn_id)
                         )
         if action == "start" and payload.get("kind", "demo") == "demo":
             if self.phase == "recovered" and task != self.task and reply.get("target") == "windows":
@@ -156,8 +160,12 @@ def main():
     parser.add_argument("--recovery-audit", type=Path)
     parser.add_argument("--example-output-file", type=Path,
                         help="Provide the runner an independent expected synthetic reply.")
+    parser.add_argument("--delay-example-preview", action="store_true",
+                        help="Publish completion on receipt read two, and preview on read three.")
     parser.add_argument("--provider", choices=("empty", "rows", "codex-rows", "out-of-scope"))
     args = parser.parse_args()
+    if args.delay_example_preview and (args.recovery_audit is None or args.provider):
+        parser.error("--delay-example-preview requires the recovery fixture")
     if args.example_output_file is not None and (args.recovery_audit is None or args.provider):
         parser.error("--example-output-file requires the recovery fixture")
     if args.example_output_file is not None and args.example_output_file.resolve() == args.recovery_audit.resolve():
@@ -199,7 +207,8 @@ def main():
             example_output = f"POCKET_RELAY_FIXTURE_REPLY_{uuid.uuid4().hex}"
             args.example_output_file.write_text(example_output, encoding="ascii")
         demo = (RecoveryFixture(args.recovery_audit, read_examples, read_codex_fixture,
-                                example_output=example_output) if args.recovery_audit
+                                example_output=example_output,
+                                delay_example_preview=args.delay_example_preview) if args.recovery_audit
                 else Demo(read_examples=read_examples))
         try:
             serve("127.0.0.1", args.port, cert, key, demo)

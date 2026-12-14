@@ -902,6 +902,36 @@ class TLSSubprocessTest(unittest.TestCase):
                              [f"start {task}", f"drop {task}", f"resume {task}"])
 
     @unittest.skipUnless(shutil.which("openssl"), "OpenSSL not installed")
+    def test_simulator_fixture_can_publish_completion_before_preview(self):
+        with tempfile.TemporaryDirectory() as directory:
+            audit = Path(directory) / "example-audit.txt"
+            expected_file = Path(directory) / "expected-reply.txt"
+            _, call, _, code = self.launch("--recovery-audit", str(audit),
+                                           "--example-output-file", str(expected_file),
+                                           "--delay-example-preview", script=SESSION_FIXTURE)
+            expected = expected_file.read_text(encoding="ascii")
+            self.assertRegex(expected, r"\APOCKET_RELAY_FIXTURE_REPLY_[0-9a-f]{32}\Z")
+            token = call({"action": "pair", "code": code})["token"]
+            options = {"token": token, "id": str(uuid.uuid4()), "session_id": "fixture-session-002"}
+            with self.assertRaises(json.JSONDecodeError):
+                call(dict(options, action="session_example_start"))
+            read = dict(options, action="session_example_receipt")
+            output = dict(options, action="session_example_output")
+            receipt = call(read)["session_example_receipt"]
+            status = {"id": options["id"], "session_id": options["session_id"], "state": "acknowledged"}
+            self.assertEqual(call(output), {"session_example_output": status})
+            self.assertEqual(call(read), {"session_example_receipt": receipt})
+            status["state"] = "completed"
+            for _ in range(2):
+                self.assertEqual(call(output), {"session_example_output": status})
+            self.assertEqual(call(read), {"session_example_receipt": receipt})
+            self.assertEqual(call(output), {"session_example_output": dict(status, text=expected)})
+            # A duplicate client submit is rejected by the fixture's start-count check.
+            with self.assertRaises(json.JSONDecodeError):
+                call(dict(options, action="session_example_start"))
+            self.assertEqual(call(read), {"error": "synthetic_duplicate_or_mismatched_example_dispatch"})
+
+    @unittest.skipUnless(shutil.which("openssl"), "OpenSSL not installed")
     def test_simulator_fixture_loses_submit_reply_and_recovers_same_receipt(self):
         with tempfile.TemporaryDirectory() as directory:
             audit = Path(directory) / "example-audit.txt"
