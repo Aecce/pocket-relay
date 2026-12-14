@@ -471,15 +471,29 @@ def serve(bind, port, cert, key, demo):
         print(f"READY {bind}:{listener.getsockname()[1]}", flush=True)
         print(f"FINGERPRINT {fingerprint}", flush=True)
         print(f"PAIR {demo.code}" if not demo.token_digest else "PAIR retained", flush=True)
-        while True:
+        _serve_connections(listener, context, demo)
+
+
+def _serve_connections(listener, context, demo, *, stopped=None):
+    # Only the fixture needs an idle check. The default bridge still blocks
+    # in accept; the SQLite owner stays here, never in the provider thread.
+    collect_idle = demo.fixture_executor is not None
+    if collect_idle or stopped is not None:
+        listener.settimeout(0.1)
+    while stopped is None or not stopped():
+        if collect_idle:
+            demo.collect_fixture_result()
+        try:
             conn, _ = listener.accept()
-            with conn:
-                conn.settimeout(3)
-                try:
-                    with context.wrap_socket(conn, server_side=True) as secure:
-                        exchange(secure, demo)
-                except OSError:
-                    continue
+        except socket.timeout:
+            continue
+        with conn:
+            conn.settimeout(3)
+            try:
+                with context.wrap_socket(conn, server_side=True) as secure:
+                    exchange(secure, demo)
+            except OSError:
+                continue
 
 
 def configured_codex_reader(executable, workspace):

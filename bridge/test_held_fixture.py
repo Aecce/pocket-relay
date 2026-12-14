@@ -1,5 +1,6 @@
 """Two-party TLS regression using only a gated, zero-model fixture."""
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import closing
 import hashlib
 import hmac
 import json
@@ -7,6 +8,7 @@ from queue import Queue
 from pathlib import Path
 import shutil
 import socket
+import sqlite3
 import ssl
 import tempfile
 import threading
@@ -14,12 +16,12 @@ import time
 import unittest
 import uuid
 
-from task_demo import CompletedExample, Demo, DISPATCH_EXAMPLE, exchange, make_certificate
+from task_demo import CompletedExample, Demo, DISPATCH_EXAMPLE, _serve_connections, make_certificate
 
 
 class HeldFixtureTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("openssl"), "OpenSSL not installed")
-    def test_tls_reconnect_recovers_pending_receipt_before_worker_finishes(self):
+    def test_tls_recovers_pending_then_idle_commit_survives_restart(self):
         entered, release = threading.Event(), threading.Event()
         task, turn = str(uuid.uuid4()), str(uuid.uuid4())
         reply_text = "模拟原回复 " + uuid.uuid4().hex
@@ -45,28 +47,21 @@ class HeldFixtureTest(unittest.TestCase):
             tls_client.verify_mode = ssl.CERT_NONE  # Match the exact local pin before sending.
             listener.bind(("127.0.0.1", 0))
             listener.listen()
-            listener.settimeout(0.1)
             stop = threading.Event()
             codes = Queue(maxsize=1)
 
-            def serve():
-                demo = Demo(dispatch_example=provider, fixture_executor=worker)
+            db_path = Path(directory) / "receipts.sqlite3"
+
+            def serve_on(sock):
+                demo = Demo(db_path=db_path, dispatch_example=provider, fixture_executor=worker)
                 try:
                     codes.put_nowait(demo.code)
-                    while not stop.is_set():
-                        try:
-                            conn, _ = listener.accept()
-                        except socket.timeout:
-                            continue
-                        with conn:
-                            conn.settimeout(2)
-                            with tls_server.wrap_socket(conn, server_side=True) as secure:
-                                exchange(secure, demo)
+                    _serve_connections(sock, tls_server, demo, stopped=stop.is_set)
                 finally:
                     demo.db.close()
 
             address = listener.getsockname()
-            serving = server.submit(serve)
+            serving = server.submit(serve_on, listener)
 
             def call(payload):
                 with socket.create_connection(address, timeout=2) as raw:
@@ -95,18 +90,48 @@ class HeldFixtureTest(unittest.TestCase):
                 self.assertEqual(request("receipt", id=other), {"error": "unknown_example_receipt"})
                 self.assertEqual(calls, [(DISPATCH_EXAMPLE, task)])
 
+                # No TLS exchanges from here through owner shutdown: observe
+                # the committed row with an independent, read-only connection.
                 release.set()
-                deadline = time.monotonic() + 2
-                while True:
-                    output = request("output")["session_example_output"]
-                    if output["state"] == "completed" or time.monotonic() >= deadline:
-                        break
-                    time.sleep(0.01)
-                self.assertEqual(output, dict(pending, state="completed", text=reply_text))
-                self.assertEqual(request("receipt"), {
-                    "session_example_receipt": dict(pending, state="acknowledged", simulated_turn_id=turn)
-                })
-                self.assertEqual(calls, [(DISPATCH_EXAMPLE, task)])
+                deadline = time.monotonic() + 3
+                with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as observer:
+                    while True:
+                        row = observer.execute(
+                            "SELECT simulated_turn_id, completed, output_text "
+                            "FROM example_dispatches WHERE id = ?", (task,)
+                        ).fetchone()
+                        if row[1] or time.monotonic() >= deadline:
+                            break
+                        time.sleep(0.01)
+                self.assertEqual(row, (turn, 1, reply_text))
+                stop.set()
+                serving.result(timeout=4)
+                listener.close()
+
+                # A fresh listener and a new DB owner recover the same receipt
+                # using the original certificate pin and device credential.
+                with socket.socket() as restarted:
+                    restarted.bind(("127.0.0.1", 0))
+                    restarted.listen()
+                    address = restarted.getsockname()
+                    stop.clear()
+                    serving = server.submit(serve_on, restarted)
+                    try:
+                        codes.get(timeout=2)
+                        self.assertEqual(request("output"), {
+                            "session_example_output": dict(pending, state="completed", text=reply_text)
+                        })
+                        expected_receipt = {
+                            "session_example_receipt":
+                                dict(pending, state="acknowledged", simulated_turn_id=turn)
+                        }
+                        self.assertEqual(request("receipt"), expected_receipt)
+                        self.assertEqual(request("start"), expected_receipt)
+                        self.assertEqual(calls, [(DISPATCH_EXAMPLE, task)])
+                    finally:
+                        stop.set()
+                        serving.result(timeout=4)
+
             finally:
                 release.set()
                 stop.set()
