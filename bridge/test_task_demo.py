@@ -780,6 +780,36 @@ class TLSSubprocessTest(unittest.TestCase):
                                  "POCKET_RELAY_FOLLOWUP:" + expected)
             self.assertEqual(audit.read_text(encoding="ascii").splitlines(), expected_dispatches)
 
+    @unittest.skipUnless(shutil.which("openssl"), "OpenSSL not installed")
+    def test_two_turn_child_preview_waits_for_runner_release(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            release, audit, expected = [work / file for file in ("release", "audit", "expected")]
+            _, call, _, code = self.launch("--two-turn-example",
+                                           "--two-turn-preview-release", str(release),
+                                           "--two-turn-dispatch-audit", str(audit),
+                                           "--example-output-file", str(expected),
+                                           script=SESSION_FIXTURE)
+            token = call({"action": "pair", "code": code})["token"]
+            session = {"token": token, "session_id": "fixture-session-002"}
+            parent_id, child_id = str(uuid.uuid4()), str(uuid.uuid4())
+            parent, child = dict(session, id=parent_id), dict(session, id=child_id)
+            call(dict(parent, action="session_example_start"))
+            first = expected.read_text(encoding="ascii")
+            ack = call(dict(child, action="session_example_followup", parent_id=parent_id))
+            read = dict(child, action="session_example_output")
+            self.assertEqual(call(read)["session_example_output"], {
+                "id": child_id, "session_id": session["session_id"], "state": "completed"
+            })
+            self.assertEqual(call(dict(parent, action="session_example_output"))["session_example_output"]["text"],
+                             first)
+            self.assertEqual(call(dict(child, action="session_example_receipt")), ack)
+            release.touch()
+            self.assertEqual(call(read)["session_example_output"]["text"], "POCKET_RELAY_FOLLOWUP:" + first)
+            self.assertEqual(call(dict(child, action="session_example_receipt")), ack)
+            self.assertEqual(audit.read_text(encoding="ascii").splitlines(),
+                             [f"first {parent_id}", f"followup {child_id}"])
+
     @staticmethod
     def stop(process):
         if process.poll() is None:

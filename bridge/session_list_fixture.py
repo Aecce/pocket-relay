@@ -183,6 +183,40 @@ def provider(mode):
     reply(2, {"data": [] if mode == "empty" else rows, "nextCursor": "not-exported"})
 
 
+class TwoTurnFixture(Demo):
+    def __init__(self, expected, dispatch_audit, preview_release):
+        super().__init__(read_examples=lambda: list(SESSION_EXAMPLES),
+                         dispatch_example=self.first_reply, followup_example=self.followup_reply)
+        self.expected = expected
+        self.dispatch_audit = dispatch_audit
+        self.preview_release = preview_release
+        self.children = set()
+
+    def record_dispatch(self, kind, request):
+        if self.dispatch_audit is not None:
+            with self.dispatch_audit.open("a", encoding="ascii") as audit:
+                print(kind, request, file=audit)
+
+    def first_reply(self, _session, request):
+        self.record_dispatch("first", request)
+        return CompletedExample(str(uuid.uuid4()), self.expected)
+
+    def followup_reply(self, _session, request, _turn, stored_reply):
+        self.record_dispatch("followup", request)
+        if self.preview_release is not None:
+            self.children.add(request)
+        return CompletedExample(str(uuid.uuid4()), f"POCKET_RELAY_FOLLOWUP:{stored_reply}")
+
+    def example_receipt(self, request_id, session_id, *, start, output=False, parent_id=None):
+        reply = super().example_receipt(request_id, session_id, start=start, output=output, parent_id=parent_id)
+        preview = reply.get("session_example_output")
+        if (preview is not None and "text" in preview and request_id in self.children
+                and not self.preview_release.is_file()):
+            # The original is already saved. Suppress only the child preview, not the receipt.
+            del preview["text"]
+        return reply
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=48082)
@@ -198,7 +232,15 @@ def main():
                         help="Enable a fixed follow-up on this disposable loopback fixture.")
     parser.add_argument("--two-turn-dispatch-audit", type=Path,
                         help="Record request IDs of the synthetic dispatch callbacks.")
+    parser.add_argument("--two-turn-preview-release", type=Path,
+                        help="Hide completed follow-up text until this runner-owned file appears.")
     args = parser.parse_args()
+    if args.two_turn_preview_release is not None:
+        release = args.two_turn_preview_release.resolve()
+        others = (args.example_output_file, args.two_turn_dispatch_audit)
+        if (not args.two_turn_example or release.exists()
+                or any(p is not None and p.resolve() == release for p in others)):
+            parser.error("Preview release requires two-turn mode and a new, separate file")
     if args.two_turn_dispatch_audit is not None:
         audit = args.two_turn_dispatch_audit.resolve()
         if (not args.two_turn_example or audit.exists()
@@ -267,24 +309,8 @@ def main():
                                 delay_example_preview=args.delay_example_preview,
                                 release_example=args.release_example_file,
                                 fixture_executor=executor) if args.recovery_audit
-                else Demo(read_examples=read_examples))
-        if args.two_turn_example:
-            def record_dispatch(kind, request):
-                if args.two_turn_dispatch_audit is not None:
-                    with args.two_turn_dispatch_audit.open("a", encoding="ascii") as audit:
-                        print(kind, request, file=audit)
-
-            def first_reply(_session, request):
-                record_dispatch("first", request)
-                return CompletedExample(str(uuid.uuid4()), example_output)
-
-            def followup_reply(_session, request, _turn, stored_reply):
-                record_dispatch("followup", request)
-                return CompletedExample(str(uuid.uuid4()), f"POCKET_RELAY_FOLLOWUP:{stored_reply}")
-
-            demo.read_examples = lambda: list(SESSION_EXAMPLES)
-            demo.dispatch_example = first_reply
-            demo.followup_example = followup_reply
+                else TwoTurnFixture(example_output, args.two_turn_dispatch_audit, args.two_turn_preview_release)
+                if args.two_turn_example else Demo(read_examples=read_examples))
         try:
             serve("127.0.0.1", args.port, cert, key, demo)
         finally:
