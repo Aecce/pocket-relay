@@ -335,6 +335,96 @@ final class SecureTaskDemoTests: XCTestCase {
         XCTAssertTrue(reopened.buttons["demo.example.followup.read"].exists)
     }
 
+    func testSameProcessForegroundReadsOriginalFollowup() throws {
+        let marker = "FOREGROUND:"
+        let fixture = TaskDemoFixture.expectedReply
+        try XCTSkipUnless(fixture.hasPrefix(marker), "Requires the dedicated foreground fixture.")
+        let expectedFirst = String(fixture.dropFirst(marker.count))
+        let prefix = "POCKET_RELAY_FIXTURE_REPLY_"
+        guard expectedFirst.hasPrefix(prefix) else { return XCTFail("Invalid synthetic reply") }
+        let nonce = String(expectedFirst.dropFirst(prefix.count))
+        guard nonce.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil else {
+            return XCTFail("Invalid rendezvous nonce")
+        }
+        let app = launch(pin: TaskDemoFixture.fingerprint, reset: true, port: "48084",
+                         twoTurns: true, foregroundFixture: true)
+        app.buttons["demo.pair"].tap()
+        waitForText(app, "已配对")
+        let process = app.staticTexts["demo.fixture.process"]
+        guard process.waitForExistence(timeout: 12) else { return XCTFail("Process marker absent") }
+        let processID = process.label
+        XCTAssertNotNil(UUID(uuidString: processID))
+        let list = app.buttons["demo.sessions.open"]
+        for _ in 0..<3 where !list.isHittable { app.scrollViews.firstMatch.swipeDown() }
+        guard list.isHittable else { return XCTFail("Session list not tappable") }
+        list.tap()
+        let row = app.buttons["demo.sessions.row.fixture-session-002"]
+        guard row.waitForExistence(timeout: 15), row.isHittable else {
+            return XCTFail("Two-turn example not tappable")
+        }
+        row.tap()
+        let dispatch = app.buttons["demo.example.dispatch"]
+        guard dispatch.waitForExistence(timeout: 12), dispatch.isHittable else {
+            return XCTFail("First send not tappable")
+        }
+        dispatch.tap()
+        app.buttons["确认提交内置模拟任务"].tap()
+        waitForText(app, expectedFirst, timeout: 20, element: "demo.example.output")
+        let send = app.buttons["demo.example.followup.send"]
+        guard send.waitForExistence(timeout: 12) else { return XCTFail("Follow-up missing") }
+        for _ in 0..<3 where !send.isHittable { app.scrollViews.firstMatch.swipeUp() }
+        guard send.isHittable else { return XCTFail("Follow-up not tappable") }
+        send.tap()
+        waitForText(app, "尚未读到追问回复，未重发", timeout: 20, element: "demo.example.followup.status")
+        XCTAssertFalse(app.staticTexts["demo.example.followup.output"].exists)
+
+        let childLabel = app.staticTexts["demo.example.followup.id"].label
+        let childPrefix = "模拟追问编号："
+        let child = String(childLabel.dropFirst(childPrefix.count))
+        guard childLabel.hasPrefix(childPrefix), UUID(uuidString: child)?.uuidString.lowercased() == child else {
+            return XCTFail("Missing canonical child ID")
+        }
+        let temp = FileManager.default.temporaryDirectory
+        let stem = "pocket-relay-foreground-\(nonce)"
+        let background = temp.appendingPathComponent(stem + ".background")
+        let ready = temp.appendingPathComponent(stem + ".ready")
+        let second = temp.appendingPathComponent(stem + ".second")
+        defer {
+            for file in [background, ready] { try? FileManager.default.removeItem(at: file) }
+        }
+        XCUIDevice.shared.press(.home)
+        guard waitForBackground(app) else {
+            return XCTFail("App did not enter the background")
+        }
+        try child.write(to: background, atomically: true, encoding: .ascii)
+        let released = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            (try? String(contentsOf: ready, encoding: .ascii)) == child
+        }, object: nil)
+        guard XCTWaiter.wait(for: [released], timeout: 15) == .completed,
+              app.state == .runningBackground || app.state == .runningBackgroundSuspended else {
+            return XCTFail("Fixture did not release while the same app was still backgrounded")
+        }
+        app.activate()
+        waitForText(app, "POCKET_RELAY_FOLLOWUP:" + expectedFirst, timeout: 20,
+                    element: "demo.example.followup.output")
+        XCTAssertEqual(app.staticTexts["demo.example.followup.id"].label, childLabel)
+        XCTAssertEqual(app.staticTexts["demo.example.output"].label, expectedFirst)
+        XCTAssertEqual(process.label, processID, "Activation relaunched the app")
+        XCTAssertTrue(app.buttons["demo.example.followup.read"].exists)
+        XCTAssertFalse(app.buttons["demo.example.followup.send"].exists)
+
+        XCUIDevice.shared.press(.home)
+        guard waitForBackground(app) else {
+            return XCTFail("Second return did not start from background")
+        }
+        app.activate()
+        XCTAssertEqual(process.label, processID)
+        XCTAssertEqual(app.staticTexts["demo.example.followup.output"].label,
+                       "POCKET_RELAY_FOLLOWUP:" + expectedFirst)
+        // Left for the runner to check after Xcode completes.
+        try child.write(to: second, atomically: true, encoding: .ascii)
+    }
+
     #if POCKET_RELAY_ACK_GATE
     func testRecoversReplyCommittedWhileAppWasTerminated() throws {
         let app = launch(pin: TaskDemoFixture.fingerprint, reset: true, port: "48083")
@@ -514,6 +604,13 @@ final class SecureTaskDemoTests: XCTestCase {
         XCTAssertFalse(app.buttons["demo.start"].exists)
     }
 
+    private func waitForBackground(_ app: XCUIApplication) -> Bool {
+        let backgrounded = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            app.state == .runningBackground || app.state == .runningBackgroundSuspended
+        }, object: nil)
+        return XCTWaiter.wait(for: [backgrounded], timeout: 8) == .completed
+    }
+
     private func selectTarget(_ app: XCUIApplication, _ label: String) {
         let picker = app.buttons["demo.target"]
         XCTAssertTrue(picker.waitForExistence(timeout: 12))
@@ -525,10 +622,12 @@ final class SecureTaskDemoTests: XCTestCase {
 
     private func launch(pin: String, reset: Bool = false, host: String = "127.0.0.1",
                         port: String = "48082", code: String = TaskDemoFixture.code,
-                        localAccessTest: String = "", twoTurns: Bool = false) -> XCUIApplication {
+                        localAccessTest: String = "", twoTurns: Bool = false,
+                        foregroundFixture: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments = ["--secure-demo-test-loopback"] + (reset ? ["--secure-demo-test-reset"] : [])
             + (twoTurns ? ["--secure-demo-test-two-turns"] : [])
+            + (foregroundFixture ? ["--secure-demo-test-foreground"] : [])
         app.launchEnvironment = [
             "POCKET_DEMO_HOST": host,
             "POCKET_DEMO_PORT": port,
