@@ -808,7 +808,8 @@ class TLSSubprocessTest(unittest.TestCase):
             self.assertEqual(call(read)["session_example_output"]["text"], "POCKET_RELAY_FOLLOWUP:" + first)
             self.assertEqual(call(dict(child, action="session_example_receipt")), ack)
             self.assertEqual(audit.read_text(encoding="ascii").splitlines(),
-                             [f"first {parent_id}", f"followup {child_id}"])
+                             [f"first {parent_id}", f"followup {child_id}",
+                              f"child_read_waiting {child_id}", f"child_read_ready {child_id}"])
 
     @staticmethod
     def stop(process):

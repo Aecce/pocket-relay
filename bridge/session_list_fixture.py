@@ -210,10 +210,12 @@ class TwoTurnFixture(Demo):
     def example_receipt(self, request_id, session_id, *, start, output=False, parent_id=None):
         reply = super().example_receipt(request_id, session_id, start=start, output=output, parent_id=parent_id)
         preview = reply.get("session_example_output")
-        if (preview is not None and "text" in preview and request_id in self.children
-                and not self.preview_release.is_file()):
-            # The original is already saved. Suppress only the child preview, not the receipt.
-            del preview["text"]
+        if preview is not None and "text" in preview and request_id in self.children:
+            released = self.preview_release.is_file()
+            self.record_dispatch("child_read_ready" if released else "child_read_waiting", request_id)
+            if not released:
+                # The original is saved; only its preview is withheld.
+                del preview["text"]
         return reply
 
 
