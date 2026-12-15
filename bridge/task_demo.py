@@ -113,11 +113,12 @@ class Demo:
     def __init__(self, clock=time.monotonic, db_path=":memory:", re_pair=False, *,
                  read_examples=None, read_codex_sessions=None, dispatch_example=simulate_dispatch,
                  fixture_executor=None, fixture_scope=None, read_fixture_metadata=None,
-                 confirm_fixture=None):
+                 confirm_fixture=None, followup_example=None):
         # The examples and explicitly enabled real provider are separate routes.
         self.read_examples = read_examples
         self.read_codex_sessions = read_codex_sessions
         self.dispatch_example = dispatch_example
+        self.followup_example = followup_example  # Injected fixture only; not configured by the CLI.
         # Opt-in synthetic test only. At most one Future; all receipt writes
         # stay on the same owner thread. The CLI never supplies an executor.
         self.fixture_executor = fixture_executor
@@ -168,6 +169,8 @@ class Demo:
                 # Previously marked-completed receipts always rendered the built-in reply.
                 self.db.execute("UPDATE example_dispatches SET output_text = ? WHERE completed = 1",
                                 (EXAMPLE_OUTPUT,))
+            if "parent_id" not in dispatch_columns:
+                self.db.execute("ALTER TABLE example_dispatches ADD COLUMN parent_id TEXT")
             if re_pair:
                 self.db.execute("DELETE FROM pairing")
         row = self.db.execute("SELECT digest FROM pairing WHERE id=1").fetchone()
@@ -313,6 +316,14 @@ class Demo:
             return self.example_receipt(payload["id"], payload["session_id"],
                                         start=action == "session_example_start",
                                         output=action == "session_example_output")
+        if action == "session_example_followup" and self.followup_example is not None:
+            if keys != {"action", "token", "id", "session_id", "parent_id"}:
+                return {"error": "invalid_request"}
+            parent_id = payload["parent_id"]
+            if not canonical_id(parent_id) or parent_id == payload["id"]:
+                return {"error": "invalid_id"}
+            return self.example_receipt(payload["id"], payload["session_id"], start=True,
+                                        parent_id=parent_id)
         if action == "start" and START_KEYS <= keys <= START_KEYS | {"target", "kind"}:
             task = payload.get("id")
             target = payload.get("target", "windows")
@@ -413,7 +424,7 @@ class Demo:
         self.record_example_result(request_id, result)
         self.fixture_inflight = None
 
-    def example_receipt(self, request_id, session_id, *, start, output=False):
+    def example_receipt(self, request_id, session_id, *, start, output=False, parent_id=None):
         if not canonical_id(request_id):
             return {"error": "invalid_id"}
         if session_id != DISPATCH_EXAMPLE:
@@ -422,14 +433,16 @@ class Demo:
         # Own this receipt by pairing. Reserve the ID durably before dispatch,
         # so replays after a lost phone reply or uncertain provider never send again.
         row = self.db.execute(
-            "SELECT owner_digest, session_id, simulated_turn_id, completed, output_text "
+            "SELECT owner_digest, session_id, simulated_turn_id, completed, output_text, parent_id "
             "FROM example_dispatches WHERE id = ?",
             (request_id,)
         ).fetchone()
         if row:
             if row[:2] != (self.token_digest, session_id):
                 return {"error": "unknown_example_receipt"}
-            turn_id, completed, output_text = row[2:]
+            turn_id, completed, output_text, saved_parent = row[2:]
+            if start and parent_id != saved_parent:
+                return {"error": "unknown_example_receipt"}
             if output:
                 preview = {"id": request_id, "session_id": session_id,
                            "state": "acknowledged" if turn_id else "awaiting_confirmation"}
@@ -441,25 +454,37 @@ class Demo:
         elif not start:
             return {"error": "unknown_example_receipt"}
         else:
+            dispatch = self.dispatch_example
+            dispatch_args = (session_id, request_id)
+            if parent_id is not None:
+                parent = self.db.execute(
+                    "SELECT simulated_turn_id, output_text FROM example_dispatches "
+                    "WHERE id = ? AND owner_digest = ? AND session_id = ? AND completed = 1",
+                    (parent_id, self.token_digest, session_id)
+                ).fetchone()
+                if not parent or not canonical_id(parent[0]) or bounded_example_output(parent[1]) is None:
+                    return {"error": "unknown_example_receipt"}
+                dispatch = self.followup_example
+                dispatch_args += parent
             if self.db.execute("SELECT count(*) FROM example_dispatches").fetchone()[0] >= DISPATCH_LIMIT:
                 return {"error": "example_dispatch_limit"}
             if self.fixture_inflight is not None:
                 return {"error": "example_fixture_busy"}
             with self.db:
                 self.db.execute(
-                    "INSERT INTO example_dispatches (id, owner_digest, session_id) VALUES (?, ?, ?)",
-                    (request_id, self.token_digest, session_id)
+                    "INSERT INTO example_dispatches (id, owner_digest, session_id, parent_id) VALUES (?, ?, ?, ?)",
+                    (request_id, self.token_digest, session_id, parent_id)
                 )
             turn_id = None
             if self.fixture_executor is None:
                 try:
-                    dispatched = self.dispatch_example(session_id, request_id)
+                    dispatched = dispatch(*dispatch_args)
                 except (OSError, RuntimeError):
                     dispatched = None
                 turn_id = self.record_example_result(request_id, dispatched)
             else:
                 try:
-                    future = self.fixture_executor.submit(self.dispatch_example, session_id, request_id)
+                    future = self.fixture_executor.submit(dispatch, *dispatch_args)
                 except RuntimeError:
                     # Preserve the durable receipt without retrying an uncertain dispatch.
                     pass
