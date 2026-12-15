@@ -173,11 +173,16 @@ class Demo:
         row = self.db.execute("SELECT digest FROM pairing WHERE id=1").fetchone()
         self.token_digest = row[0] if row else None
 
-    def check_fixture_scope(self, session_id):
+    def bound_fixture_scope(self, session_id):
         scope = self.fixture_scope
-        if (scope is None or self.read_fixture_metadata is None
-                or not same_secret(self.token_digest, scope.pairing_digest)
+        if (scope is None or not same_secret(self.token_digest, scope.pairing_digest)
                 or session_id != scope.session_id):
+            return None
+        return scope
+
+    def check_fixture_scope(self, session_id):
+        scope = self.bound_fixture_scope(session_id)
+        if scope is None or self.read_fixture_metadata is None:
             return False
         try:
             metadata = self.read_fixture_metadata(scope.workspace_label, scope.session_id)
@@ -185,6 +190,18 @@ class Demo:
             return False
         expected = {"workspace": scope.workspace_label, "session_id": scope.session_id}
         return type(metadata) is dict and metadata == expected
+
+    def read_scoped_fixture_receipt(self, request_id, session_id):
+        scope = self.bound_fixture_scope(session_id)
+        if scope is None:
+            return {"error": "fixture_scope_denied"}
+        row = self.db.execute(
+            """SELECT completed FROM scoped_fixture_receipts
+               WHERE id = ? AND owner_digest = ? AND workspace = ? AND session_id = ?""",
+            (request_id, self.token_digest, scope.workspace_label, scope.session_id)).fetchone()
+        if row is None:
+            return {"error": "fixture_receipt_unavailable"}
+        return {"fixture_state": "complete" if row[0] else "unconfirmed"}
 
     def confirm_scoped_fixture(self, request_id, session_id):
         try:
@@ -264,6 +281,16 @@ class Demo:
             if keys != {"action", "token", "session_id"}:
                 return {"error": "invalid_request"}
             return {"fixture_eligible": self.check_fixture_scope(payload["session_id"])}
+        if action == "fixture_receipt" and self.fixture_scope is not None:
+            if keys != {"action", "token", "id", "session_id"}:
+                return {"error": "invalid_request"}
+            request_id = payload["id"]
+            try:
+                if not isinstance(request_id, str) or len(request_id) != 36 or str(uuid.UUID(request_id)) != request_id:
+                    return {"error": "invalid_id"}
+            except ValueError:
+                return {"error": "invalid_id"}
+            return self.read_scoped_fixture_receipt(request_id, payload["session_id"])
         if action == "fixture_confirm" and self.confirm_fixture is not None:
             if keys != {"action", "token", "id", "session_id"}:
                 return {"error": "invalid_request"}

@@ -137,3 +137,42 @@ class FixtureConfirmTests(unittest.TestCase):
                 self.bridge.confirm_fixture = effect
                 self.assertEqual(self.confirm(), {"fixture_state": "unconfirmed"})
                 self.assertEqual(effect_count(), count)
+
+    def test_receipt_read_works_with_submit_dependencies_disabled_and_writes_forbidden(self):
+        self.assertEqual(self.confirm(), {"fixture_state": "complete"})
+        interrupted = "d89088db-8b33-497c-ac57-d52b68edfff8"
+        self.callback.side_effect = RuntimeError("synthetic interruption")
+        self.assertEqual(self.confirm(id=interrupted), {"fixture_state": "unconfirmed"})
+        self.bridge = self.open()
+        self.bind()
+        self.bridge.confirm_fixture = None
+        self.read.reset_mock()
+        self.read.side_effect = AssertionError("receipt lookup must not query live metadata")
+        self.bridge.db.execute("PRAGMA query_only = ON")
+        before = self.bridge.db.execute("SELECT * FROM scoped_fixture_receipts ORDER BY id").fetchall()
+        self.assertEqual(self.confirm(action="fixture_receipt"), {"fixture_state": "complete"})
+        self.assertEqual(self.confirm(action="fixture_receipt", id=interrupted),
+                         {"fixture_state": "unconfirmed"})
+        self.assertEqual(self.confirm(action="fixture_receipt", id="d89088db-8b33-497c-ac57-d52b68edfff9"),
+                         {"error": "fixture_receipt_unavailable"})
+        self.assertEqual(self.confirm(action="fixture_receipt", session_id="other"),
+                         {"error": "fixture_scope_denied"})
+        self.bridge.fixture_scope = FixtureScope(self.bridge.token_digest, "other-workspace", "session-a")
+        self.assertEqual(self.confirm(action="fixture_receipt"), {"error": "fixture_receipt_unavailable"})
+        self.bridge.fixture_scope = None
+        self.assertEqual(self.confirm(action="fixture_receipt"), {"error": "invalid_request"})
+        self.assertEqual(self.bridge.db.execute("SELECT * FROM scoped_fixture_receipts ORDER BY id").fetchall(), before)
+        self.read.assert_not_called()
+        self.assertEqual(self.callback.call_count, 2)
+
+    def test_new_pairing_cannot_read_prior_receipt(self):
+        self.assertEqual(self.confirm(), {"fixture_state": "complete"})
+        original_scope = self.bridge.fixture_scope
+        self.bridge = self.open(re_pair=True)
+        self.bridge.fixture_scope = original_scope
+        self.assertEqual(self.confirm(action="fixture_receipt"), {"error": "not_paired"})
+        self.token = self.pair()
+        self.assertEqual(self.confirm(action="fixture_receipt"), {"error": "fixture_scope_denied"})
+        self.bind()
+        self.assertEqual(self.confirm(action="fixture_receipt"), {"error": "fixture_receipt_unavailable"})
+        self.callback.assert_called_once_with()
