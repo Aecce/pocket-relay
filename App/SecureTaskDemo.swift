@@ -1458,7 +1458,9 @@ private struct RecentDemoReceiptsView: View {
                     Button("关闭") { dismiss() }.accessibilityIdentifier("demo.history.close")
                 }
             }
-            .task(id: revision) { await fetch() }
+            .task(id: revision) { [requestRevision = revision] in
+                await fetch(requestRevision: requestRevision)
+            }
         }
         .navigationViewStyle(.stack)
     }
@@ -1477,9 +1479,11 @@ private struct RecentDemoReceiptsView: View {
         revision += 1
     }
 
-    private func fetch() async {
+    private func fetch(requestRevision: Int) async {
+        // A superseded SwiftUI task can start after a newer selection.
+        // Do not clear the current view or issue a read in that case.
+        guard !Task.isCancelled, revision == requestRevision else { return }
         let row = selected
-        let requestRevision = revision
         let requestTarget = target
         message = "正在读取…"
         if row == nil { rows = nil } else { events = [] }
