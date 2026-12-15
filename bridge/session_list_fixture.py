@@ -12,7 +12,7 @@ import time
 import uuid
 
 from codex_session_probe import ProbeError, _probe
-from task_demo import CompletedExample, EXAMPLE_OUTPUT, Demo, make_certificate, serve
+from task_demo import CompletedExample, EXAMPLE_OUTPUT, SESSION_EXAMPLES, Demo, make_certificate, serve
 
 
 class RecoveryFixture(Demo):
@@ -194,7 +194,12 @@ def main():
     parser.add_argument("--release-example-file", type=Path,
                         help="Return the pending ack; wait for this runner-owned file before completing.")
     parser.add_argument("--provider", choices=("empty", "rows", "codex-rows", "out-of-scope"))
+    parser.add_argument("--two-turn-example", action="store_true",
+                        help="Enable a fixed follow-up on this disposable loopback fixture.")
     args = parser.parse_args()
+    if args.two_turn_example and (args.provider or args.recovery_audit
+                                 or args.delay_example_preview or args.release_example_file):
+        parser.error("--two-turn-example cannot be combined with other fixture modes")
     if args.release_example_file is not None:
         if args.recovery_audit is None or args.provider or args.delay_example_preview:
             parser.error("--release-example-file requires exclusive use of the recovery fixture")
@@ -205,9 +210,10 @@ def main():
             parser.error("Release file must be absent and distinct from output and audit files")
     if args.delay_example_preview and (args.recovery_audit is None or args.provider):
         parser.error("--delay-example-preview requires the recovery fixture")
-    if args.example_output_file is not None and (args.recovery_audit is None or args.provider):
-        parser.error("--example-output-file requires the recovery fixture")
-    if args.example_output_file is not None and args.example_output_file.resolve() == args.recovery_audit.resolve():
+    if args.example_output_file is not None and not (args.two_turn_example or args.recovery_audit and not args.provider):
+        parser.error("--example-output-file requires a recovery or two-turn fixture")
+    if (args.example_output_file is not None and args.recovery_audit is not None
+            and args.example_output_file.resolve() == args.recovery_audit.resolve()):
         parser.error("Expected output and recovery audit must use different files")
     if args.provider:
         provider(args.provider)
@@ -243,17 +249,28 @@ def main():
 
         cert, key = make_certificate(folder, "openssl")
         example_output = EXAMPLE_OUTPUT
-        if args.example_output_file is not None:
+        if args.example_output_file is not None or args.two_turn_example:
             # Test runner reads the expected value separately from the TLS data path.
             # The app never receives it as configuration or as part of the request.
             example_output = f"POCKET_RELAY_FIXTURE_REPLY_{uuid.uuid4().hex}"
-            args.example_output_file.write_text(example_output, encoding="ascii")
+            if args.example_output_file is not None:
+                args.example_output_file.write_text(example_output, encoding="ascii")
         demo = (RecoveryFixture(args.recovery_audit, read_examples, read_codex_fixture,
                                 example_output=example_output,
                                 delay_example_preview=args.delay_example_preview,
                                 release_example=args.release_example_file,
                                 fixture_executor=executor) if args.recovery_audit
                 else Demo(read_examples=read_examples))
+        if args.two_turn_example:
+            def first_reply(_session, _request):
+                return CompletedExample(str(uuid.uuid4()), example_output)
+
+            def followup_reply(_session, _request, _turn, stored_reply):
+                return CompletedExample(str(uuid.uuid4()), f"POCKET_RELAY_FOLLOWUP:{stored_reply}")
+
+            demo.read_examples = lambda: list(SESSION_EXAMPLES)
+            demo.dispatch_example = first_reply
+            demo.followup_example = followup_reply
         try:
             serve("127.0.0.1", args.port, cert, key, demo)
         finally:

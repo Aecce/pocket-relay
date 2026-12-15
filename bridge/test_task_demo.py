@@ -707,6 +707,35 @@ class TLSSubprocessTest(unittest.TestCase):
 
         return p, call, pin, code
 
+    @unittest.skipUnless(shutil.which("openssl"), "OpenSSL not installed")
+    def test_simulator_two_turn_fixture_over_pinned_tls(self):
+        with tempfile.TemporaryDirectory() as directory:
+            expected_file = Path(directory) / "first-reply.txt"
+            _, call, _, code = self.launch("--two-turn-example", "--example-output-file",
+                                           str(expected_file), script=SESSION_FIXTURE)
+            token = call({"action": "pair", "code": code})["token"]
+            self.assertEqual(call({"action": "session_examples", "token": token}),
+                             {"session_ids": ["fixture-session-001", "fixture-session-002"]})
+            parent_id, child_id = str(uuid.uuid4()), str(uuid.uuid4())
+            parent = {"token": token, "session_id": "fixture-session-002", "id": parent_id}
+            child = {**parent, "id": child_id}
+            first = call(dict(parent, action="session_example_start"))["session_example_receipt"]
+            self.assertEqual(call(dict(child, action="session_example_receipt")),
+                             {"error": "unknown_example_receipt"})
+            expected = expected_file.read_text(encoding="ascii")
+            self.assertTrue(expected.startswith("POCKET_RELAY_FIXTURE_REPLY_"))
+            self.assertEqual(call(dict(parent, action="session_example_output"))["session_example_output"]["text"],
+                             expected)
+            ask = dict(child, action="session_example_followup", parent_id=parent_id)
+            self.assertEqual(call(dict(ask, session_id="fixture-session-001")),
+                             {"error": "unknown_session_example"})
+            second = call(ask)["session_example_receipt"]
+            self.assertEqual((second["id"], second["session_id"]), (child_id, first["session_id"]))
+            self.assertNotEqual(second["simulated_turn_id"], first["simulated_turn_id"])
+            self.assertEqual(call(ask)["session_example_receipt"], second)
+            self.assertEqual(call(dict(child, action="session_example_output"))["session_example_output"]["text"],
+                             "POCKET_RELAY_FOLLOWUP:" + expected)
+
     @staticmethod
     def stop(process):
         if process.poll() is None:
