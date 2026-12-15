@@ -51,6 +51,7 @@ private struct DemoPayload: Encodable {
     var target: String? = nil
     var kind: String? = nil
     var session_id: String? = nil
+    var parent_id: String? = nil
 }
 
 private struct DemoChecksum: Decodable {
@@ -345,6 +346,7 @@ private struct SavedDemoSession: Codable {
     let target: String
     let kind: String?
     let exampleRequestID: String?
+    let exampleFollowupID: String?
 
     struct KeychainError: Error {
         let status: OSStatus
@@ -423,6 +425,9 @@ struct SecureTaskDemoView: View {
     @State private var sessionExampleMessage: String?
     @State private var exampleRequestID: String?
     @State private var exampleFetchGeneration: UUID?
+    @State private var exampleFollowupID: String?
+    @State private var followupStatus: String?
+    @State private var followupOutput: String?
     @State private var exampleDispatchMessage: String?
     @State private var exampleOutput: String?
     @State private var exampleCompletionLabel: String?
@@ -449,6 +454,11 @@ struct SecureTaskDemoView: View {
         #else
         return false
         #endif
+    }
+
+    private var followupFixtureEnabled: Bool {
+        demoLoopback && ProcessInfo.processInfo.arguments.contains("--secure-demo-test-two-turns")
+            && endpoint.map { Array($0.address.rawValue) == [127, 0, 0, 1] } == true
     }
 
     private var storageAccount: String { demoLoopback ? "simulator-test" : "device" }
@@ -681,7 +691,11 @@ struct SecureTaskDemoView: View {
                   ["demo", "checksum"].contains(saved.kind ?? "demo"),
                   saved.kind != "checksum" || saved.target == "windows",
                   saved.taskID.map({ UUID(uuidString: $0)?.uuidString.lowercased() == $0 }) ?? true,
-                  saved.exampleRequestID.map({ UUID(uuidString: $0)?.uuidString.lowercased() == $0 }) ?? true else {
+                  saved.exampleRequestID.map({ UUID(uuidString: $0)?.uuidString.lowercased() == $0 }) ?? true,
+                  saved.exampleFollowupID.map({ child in
+                      saved.exampleRequestID != nil && saved.exampleRequestID != child &&
+                          UUID(uuidString: child)?.uuidString.lowercased() == child
+                  }) ?? true else {
                 status = "本地配对记录无效，未建立连接"
                 return
             }
@@ -703,17 +717,21 @@ struct SecureTaskDemoView: View {
             }
             storageAvailable = true
             exampleRequestID = saved.exampleRequestID
-            if let id = exampleRequestID { fetchExampleDispatch(id: id, start: false) }
+            exampleFollowupID = saved.exampleFollowupID
+            if let id = exampleRequestID {
+                fetchExampleDispatch(id: id, start: false, restoreFollowup: true)
+            }
         } catch {
             status = "无法读取本机记录，未连接桥接"
         }
     }
 
     private func save(token: String, id: String?, destination: String, kind: String? = nil,
-                      exampleID: String? = nil) throws {
+                      exampleID: String? = nil, followupID: String? = nil) throws {
         try SavedDemoSession(host: host, port: port, fingerprint: fingerprint,
                              token: token, taskID: id, target: destination, kind: kind,
-                             exampleRequestID: exampleID ?? exampleRequestID)
+                             exampleRequestID: exampleID ?? exampleRequestID,
+                             exampleFollowupID: followupID ?? exampleFollowupID)
             .save(account: storageAccount)
     }
 
@@ -754,6 +772,9 @@ struct SecureTaskDemoView: View {
         }
         clearTask()
         exampleRequestID = nil
+        exampleFollowupID = nil
+        followupStatus = nil
+        followupOutput = nil
         if exampleFetchGeneration != nil {
             exampleFetchGeneration = nil
             busy = false
@@ -991,6 +1012,88 @@ struct SecureTaskDemoView: View {
             Text(verbatim: exampleOutput)
                 .accessibilityIdentifier("demo.example.output")
         }
+        if followupFixtureEnabled {
+            if let child = exampleFollowupID {
+                Text("模拟追问编号：\(child)").font(.caption)
+                    .accessibilityIdentifier("demo.example.followup.id")
+                Button("读取追问回执") { fetchFollowup(id: child, send: false) }
+                    .accessibilityIdentifier("demo.example.followup.read")
+            } else if exampleOutput != nil {
+                Button("追问一次（模拟）", action: startFollowup)
+                    .accessibilityIdentifier("demo.example.followup.send")
+            }
+            if let followupStatus {
+                Text(followupStatus)
+                    .accessibilityIdentifier("demo.example.followup.status")
+            }
+            if let followupOutput {
+                Text(verbatim: followupOutput)
+                    .accessibilityIdentifier("demo.example.followup.output")
+            }
+        }
+    }
+
+    private func startFollowup() {
+        guard followupFixtureEnabled, !busy, exampleRequestID != nil, exampleOutput != nil,
+              exampleFollowupID == nil, let token else { return }
+        let id = UUID().uuidString.lowercased()
+        do {
+            try save(token: token, id: targetLocked ? taskID : nil, destination: executionTarget,
+                     kind: targetLocked ? taskKind : nil, followupID: id)
+        } catch {
+            followupStatus = "未能保存追问编号，本次没有提交"
+            return
+        }
+        exampleFollowupID = id
+        fetchFollowup(id: id, send: true)
+    }
+
+    private func fetchFollowup(id: String, send: Bool) {
+        guard followupFixtureEnabled, !busy, exampleFollowupID == id,
+              let parent = exampleRequestID, let token, let endpoint else { return }
+        let generation = UUID()
+        exampleFetchGeneration = generation
+        busy = true
+        followupStatus = send ? "正在提交模拟追问…" : "正在读取追问回执…"
+        Task {
+            defer {
+                if exampleFetchGeneration == generation {
+                    exampleFetchGeneration = nil
+                    busy = false
+                }
+            }
+            func isCurrent() -> Bool {
+                isCurrentExampleFetch(generation, id: parent, token: token) && exampleFollowupID == id
+            }
+            do {
+                if send {
+                    let ack = try await DemoConnection(endpoint).call(.init(
+                        action: "session_example_followup", token: token, id: id,
+                        session_id: "fixture-session-002", parent_id: parent
+                    ))
+                    guard isCurrent() else { return }
+                    guard ack.error == nil, let receipt = ack.session_example_receipt,
+                          receipt.label(for: id) != nil else {
+                        followupStatus = "未能确认模拟追问，未重发"
+                        return
+                    }
+                }
+                let reply = try await DemoConnection(endpoint).call(.init(
+                    action: "session_example_output", token: token, id: id, session_id: "fixture-session-002"
+                ))
+                guard isCurrent() else { return }
+                guard reply.error == nil, let output = reply.session_example_output,
+                      output.matchesCompletion(for: id), let text = output.boundedPreview else {
+                    followupStatus = "尚未读到追问回复，未重发"
+                    return
+                }
+                followupOutput = text
+                followupStatus = "模拟追问已完成"
+            } catch {
+                guard isCurrent() else { return }
+                followupStatus = "未能读取模拟追问，未重发"
+            }
+        }
     }
 
     private func startExampleDispatch() {
@@ -1013,7 +1116,7 @@ struct SecureTaskDemoView: View {
         exampleFetchGeneration == generation && exampleRequestID == id && self.token == token
     }
 
-    private func fetchExampleDispatch(id: String, start: Bool) {
+    private func fetchExampleDispatch(id: String, start: Bool, restoreFollowup: Bool = false) {
         guard !busy, exampleRequestID == id, let endpoint, let token else { return }
         let generation = UUID()
         exampleFetchGeneration = generation
@@ -1024,6 +1127,9 @@ struct SecureTaskDemoView: View {
                 if exampleFetchGeneration == generation {
                     exampleFetchGeneration = nil
                     busy = false
+                    if restoreFollowup, let child = exampleFollowupID {
+                        fetchFollowup(id: child, send: false)
+                    }
                 }
             }
             do {
