@@ -422,6 +422,7 @@ struct SecureTaskDemoView: View {
     @State private var sessionExampleDetail: DemoSessionExample?
     @State private var sessionExampleMessage: String?
     @State private var exampleRequestID: String?
+    @State private var exampleFetchGeneration: UUID?
     @State private var exampleDispatchMessage: String?
     @State private var exampleOutput: String?
     @State private var exampleCompletionLabel: String?
@@ -753,6 +754,10 @@ struct SecureTaskDemoView: View {
         }
         clearTask()
         exampleRequestID = nil
+        if exampleFetchGeneration != nil {
+            exampleFetchGeneration = nil
+            busy = false
+        }
         exampleDispatchMessage = nil
         exampleOutput = nil
         exampleCompletionLabel = nil
@@ -1004,18 +1009,29 @@ struct SecureTaskDemoView: View {
         fetchExampleDispatch(id: id, start: true)
     }
 
+    private func isCurrentExampleFetch(_ generation: UUID, id: String, token: String) -> Bool {
+        exampleFetchGeneration == generation && exampleRequestID == id && self.token == token
+    }
+
     private func fetchExampleDispatch(id: String, start: Bool) {
         guard !busy, exampleRequestID == id, let endpoint, let token else { return }
+        let generation = UUID()
+        exampleFetchGeneration = generation
         busy = true
         exampleDispatchMessage = start ? "正在提交内置模拟任务…" : "正在读取原模拟任务回执…"
         Task {
-            defer { busy = false }
+            defer {
+                if exampleFetchGeneration == generation {
+                    exampleFetchGeneration = nil
+                    busy = false
+                }
+            }
             do {
                 let reply = try await DemoConnection(endpoint).call(.init(
                     action: start ? "session_example_start" : "session_example_receipt",
                     token: token, id: id, session_id: "fixture-session-002"
                 ))
-                guard exampleRequestID == id, self.token == token else { return }
+                guard isCurrentExampleFetch(generation, id: id, token: token) else { return }
                 switch reply.error {
                 case "not_paired": exampleDispatchMessage = "本机配对已失效，未重发"
                 case "invalid_request": exampleDispatchMessage = "桥接版本不支持内置模拟提交"
@@ -1028,24 +1044,26 @@ struct SecureTaskDemoView: View {
                     }
                     exampleDispatchMessage = exampleCompletionLabel ?? label
                     if receipt.state == "acknowledged" {
-                        await readExampleOutput(id: id, endpoint: endpoint, token: token)
+                        await readExampleOutput(id: id, endpoint: endpoint, token: token, generation: generation)
                     }
                 default: exampleDispatchMessage = "未能确认原模拟任务，未重发"
                 }
             } catch DemoNetworkError.fingerprintMismatch {
+                guard isCurrentExampleFetch(generation, id: id, token: token) else { return }
                 exampleDispatchMessage = "桥接证书指纹不匹配，已拒绝连接"
             } catch {
+                guard isCurrentExampleFetch(generation, id: id, token: token) else { return }
                 exampleDispatchMessage = exampleCompletionLabel ?? "模拟任务待确认，未重发"
             }
         }
     }
 
-    private func readExampleOutput(id: String, endpoint: DemoEndpoint, token: String) async {
+    private func readExampleOutput(id: String, endpoint: DemoEndpoint, token: String, generation: UUID) async {
         // Optional for compatibility with older bridges. A failed output read
         // does not invalidate a verified receipt or start a replacement task.
         guard let reply = try? await DemoConnection(endpoint).call(.init(
             action: "session_example_output", token: token, id: id, session_id: "fixture-session-002"
-        )), exampleRequestID == id, self.token == token, reply.error == nil,
+        )), isCurrentExampleFetch(generation, id: id, token: token), reply.error == nil,
             let output = reply.session_example_output, output.matchesCompletion(for: id) else { return }
         if let text = output.boundedPreview { exampleOutput = text }
         let label = exampleOutput == nil ? "内置模拟任务已完成，暂无可显示回复" : "内置模拟任务已完成"
