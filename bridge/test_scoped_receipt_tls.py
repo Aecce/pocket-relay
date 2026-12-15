@@ -8,6 +8,7 @@ import shutil
 import socket
 import ssl
 from tempfile import TemporaryDirectory
+from threading import Event
 import unittest
 from unittest.mock import Mock
 
@@ -28,6 +29,7 @@ class ScopedReceiptTLSTest(unittest.TestCase):
             client_tls.verify_mode = ssl.CERT_NONE
 
             def call(bridge, body, *, abandon_reply=False):
+                exchange_done = Event()
                 client, server = socket.socketpair()
                 with client, server:
                     client.settimeout(5)
@@ -40,19 +42,21 @@ class ScopedReceiptTLSTest(unittest.TestCase):
                                 raise AssertionError("fixture peer fingerprint did not match")
                             secure.sendall(json.dumps(body).encode("ascii") + b"\n")
                             if abandon_reply:
-                                # The request is sent, but the caller never consumes its reply.
+                                # Keep transport alive through server exchange, but never read its reply.
+                                if not exchange_done.wait(timeout=10):
+                                    raise AssertionError("server did not finish the synthetic exchange")
                                 return None
                             with secure.makefile("rb") as stream:
                                 return json.loads(stream.readline())
 
                     pending = worker.submit(request)
-                    with server_tls.wrap_socket(server, server_side=True) as secure:
-                        try:
+                    try:
+                        with server_tls.wrap_socket(server, server_side=True) as secure:
                             exchange(secure, bridge)
-                        except (BrokenPipeError, ssl.SSLError):
-                            if not abandon_reply:
-                                raise
-                    return pending.result(timeout=5)
+                            exchange_done.set()
+                            return pending.result(timeout=12)
+                    finally:
+                        exchange_done.set()
 
             db_path = folder / "receipts.sqlite3"
             dispatch = Mock()
