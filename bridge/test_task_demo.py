@@ -695,13 +695,16 @@ class TLSSubprocessTest(unittest.TestCase):
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE  # An exact pin is required before sending request bytes.
 
-        def call(payload, expected=pin):
+        def call(payload, expected=pin, *, before_read=None):
             with socket.create_connection(("127.0.0.1", int(port)), timeout=5) as raw:
                 with context.wrap_socket(raw, server_hostname="localhost") as secure:
                     actual = hashlib.sha256(secure.getpeercert(binary_form=True)).hexdigest()
                     if not hmac.compare_digest(actual, expected):
                         raise ValueError("certificate mismatch")
                     secure.sendall(json.dumps(payload).encode() + b"\n")
+                    if before_read is not None:
+                        before_read()
+                        return None
                     with secure.makefile("rb") as reply:
                         return json.loads(reply.readline(4096))
 
@@ -735,6 +738,47 @@ class TLSSubprocessTest(unittest.TestCase):
             self.assertEqual(call(ask)["session_example_receipt"], second)
             self.assertEqual(call(dict(child, action="session_example_output"))["session_example_output"]["text"],
                              "POCKET_RELAY_FOLLOWUP:" + expected)
+
+    @unittest.skipUnless(shutil.which("openssl"), "OpenSSL not installed")
+    def test_unread_two_turn_followup_is_recovered_without_redispatch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            audit = Path(directory) / "dispatch-audit"
+            expected_file = Path(directory) / "first-reply.txt"
+            _, call, _, code = self.launch("--two-turn-example",
+                                           "--two-turn-dispatch-audit", str(audit),
+                                           "--example-output-file", str(expected_file),
+                                           script=SESSION_FIXTURE)
+            token = call({"action": "pair", "code": code})["token"]
+            parent_id, child_id = str(uuid.uuid4()), str(uuid.uuid4())
+            parent = {"token": token, "session_id": "fixture-session-002", "id": parent_id}
+            child = {**parent, "id": child_id}
+            call(dict(parent, action="session_example_start"))
+            expected_dispatches = [f"first {parent_id}", f"followup {child_id}"]
+
+            def wait_for_child_dispatch():
+                deadline = time.monotonic() + 4
+                while time.monotonic() < deadline:
+                    if audit.read_text(encoding="ascii").splitlines() == expected_dispatches:
+                        return
+                    time.sleep(0.02)
+                self.fail("Synthetic follow-up callback did not run before disconnect")
+
+            # Let the server dispatch, then close without reading any application data.
+            self.assertIsNone(call(dict(child, action="session_example_followup", parent_id=parent_id),
+                                   before_read=wait_for_child_dispatch))
+            # New connections use only reads: no repeated start or follow-up.
+            first = call(dict(parent, action="session_example_receipt"))["session_example_receipt"]
+            second = call(dict(child, action="session_example_receipt"))["session_example_receipt"]
+            self.assertEqual((first["id"], second["id"]), (parent_id, child_id))
+            self.assertEqual(second["session_id"], first["session_id"])
+            self.assertNotEqual(second["simulated_turn_id"], first["simulated_turn_id"])
+            expected = expected_file.read_text(encoding="ascii")
+            for _ in range(2):
+                self.assertEqual(call(dict(parent, action="session_example_output"))["session_example_output"]["text"],
+                                 expected)
+                self.assertEqual(call(dict(child, action="session_example_output"))["session_example_output"]["text"],
+                                 "POCKET_RELAY_FOLLOWUP:" + expected)
+            self.assertEqual(audit.read_text(encoding="ascii").splitlines(), expected_dispatches)
 
     @staticmethod
     def stop(process):

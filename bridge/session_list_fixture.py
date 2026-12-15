@@ -196,7 +196,14 @@ def main():
     parser.add_argument("--provider", choices=("empty", "rows", "codex-rows", "out-of-scope"))
     parser.add_argument("--two-turn-example", action="store_true",
                         help="Enable a fixed follow-up on this disposable loopback fixture.")
+    parser.add_argument("--two-turn-dispatch-audit", type=Path,
+                        help="Record request IDs of the synthetic dispatch callbacks.")
     args = parser.parse_args()
+    if args.two_turn_dispatch_audit is not None:
+        audit = args.two_turn_dispatch_audit.resolve()
+        if (not args.two_turn_example or audit.exists()
+                or args.example_output_file is not None and audit == args.example_output_file.resolve()):
+            parser.error("Dispatch audit requires two-turn mode and a new, separate file")
     if args.two_turn_example and (args.provider or args.recovery_audit
                                  or args.delay_example_preview or args.release_example_file):
         parser.error("--two-turn-example cannot be combined with other fixture modes")
@@ -262,10 +269,17 @@ def main():
                                 fixture_executor=executor) if args.recovery_audit
                 else Demo(read_examples=read_examples))
         if args.two_turn_example:
-            def first_reply(_session, _request):
+            def record_dispatch(kind, request):
+                if args.two_turn_dispatch_audit is not None:
+                    with args.two_turn_dispatch_audit.open("a", encoding="ascii") as audit:
+                        print(kind, request, file=audit)
+
+            def first_reply(_session, request):
+                record_dispatch("first", request)
                 return CompletedExample(str(uuid.uuid4()), example_output)
 
-            def followup_reply(_session, _request, _turn, stored_reply):
+            def followup_reply(_session, request, _turn, stored_reply):
+                record_dispatch("followup", request)
                 return CompletedExample(str(uuid.uuid4()), f"POCKET_RELAY_FOLLOWUP:{stored_reply}")
 
             demo.read_examples = lambda: list(SESSION_EXAMPLES)
