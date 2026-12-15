@@ -201,7 +201,8 @@ class Demo:
             (request_id, self.token_digest, scope.workspace_label, scope.session_id)).fetchone()
         if row is None:
             return {"error": "fixture_receipt_unavailable"}
-        return {"fixture_state": "complete" if row[0] else "unconfirmed"}
+        return {"id": request_id, "session_id": scope.session_id,
+                "fixture_state": "complete" if row[0] else "unconfirmed"}
 
     def confirm_scoped_fixture(self, request_id, session_id):
         try:

@@ -70,6 +70,10 @@ class ScopedReceiptTLSTest(unittest.TestCase):
                         "id": "d89088db-8b33-497c-ac57-d52b68edfff7"}
                 self.assertIsNone(call(bridge, {"action": "fixture_confirm", **body}, abandon_reply=True))
                 dispatch.assert_called_once_with()
+                second_id = "d89088db-8b33-497c-ac57-d52b68edfff8"
+                self.assertEqual(call(bridge, {"action": "fixture_confirm", **body, "id": second_id}),
+                                 {"fixture_state": "complete"})
+                self.assertEqual(dispatch.call_count, 2)
             finally:
                 bridge.db.close()
 
@@ -77,12 +81,15 @@ class ScopedReceiptTLSTest(unittest.TestCase):
             reopened = Demo(db_path=db_path, fixture_scope=scope, read_fixture_metadata=unavailable)
             try:
                 reopened.db.execute("PRAGMA query_only = ON")
-                self.assertEqual(call(reopened, {"action": "fixture_receipt", **body}),
-                                 {"fixture_state": "complete"})
+                # Read in reverse order: identical states must still identify the correct task.
+                for request_id in (second_id, body["id"]):
+                    self.assertEqual(call(reopened, {"action": "fixture_receipt", **body, "id": request_id}),
+                                     {"id": request_id, "session_id": scope.session_id,
+                                      "fixture_state": "complete"})
                 self.assertEqual(call(reopened, {"action": "fixture_receipt", **body,
-                                                  "id": "d89088db-8b33-497c-ac57-d52b68edfff8"}),
+                                                  "id": "d89088db-8b33-497c-ac57-d52b68edfff9"}),
                                  {"error": "fixture_receipt_unavailable"})
                 unavailable.assert_not_called()
-                dispatch.assert_called_once_with()
+                self.assertEqual(dispatch.call_count, 2)
             finally:
                 reopened.db.close()

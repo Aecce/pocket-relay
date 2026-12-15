@@ -150,9 +150,11 @@ class FixtureConfirmTests(unittest.TestCase):
         self.read.side_effect = AssertionError("receipt lookup must not query live metadata")
         self.bridge.db.execute("PRAGMA query_only = ON")
         before = self.bridge.db.execute("SELECT * FROM scoped_fixture_receipts ORDER BY id").fetchall()
-        self.assertEqual(self.confirm(action="fixture_receipt"), {"fixture_state": "complete"})
+        self.assertEqual(self.confirm(action="fixture_receipt"),
+                         {"id": "d89088db-8b33-497c-ac57-d52b68edfff7",
+                          "session_id": "session-a", "fixture_state": "complete"})
         self.assertEqual(self.confirm(action="fixture_receipt", id=interrupted),
-                         {"fixture_state": "unconfirmed"})
+                         {"id": interrupted, "session_id": "session-a", "fixture_state": "unconfirmed"})
         self.assertEqual(self.confirm(action="fixture_receipt", id="d89088db-8b33-497c-ac57-d52b68edfff9"),
                          {"error": "fixture_receipt_unavailable"})
         self.assertEqual(self.confirm(action="fixture_receipt", session_id="other"),
