@@ -1055,15 +1055,12 @@ struct SecureTaskDemoView: View {
         exampleFetchGeneration = generation
         busy = true
         followupStatus = send ? "正在提交模拟追问…" : "正在读取追问回执…"
-        Task {
+        Task { @MainActor in
             defer {
                 if exampleFetchGeneration == generation {
                     exampleFetchGeneration = nil
                     busy = false
                 }
-            }
-            func isCurrent() -> Bool {
-                isCurrentExampleFetch(generation, id: parent, token: token) && exampleFollowupID == id
             }
             do {
                 if send {
@@ -1071,7 +1068,8 @@ struct SecureTaskDemoView: View {
                         action: "session_example_followup", token: token, id: id,
                         session_id: "fixture-session-002", parent_id: parent
                     ))
-                    guard isCurrent() else { return }
+                    guard isCurrentExampleFetch(generation, id: parent, token: token),
+                          exampleFollowupID == id else { return }
                     guard ack.error == nil, let receipt = ack.session_example_receipt,
                           receipt.label(for: id) != nil else {
                         followupStatus = "未能确认模拟追问，未重发"
@@ -1081,7 +1079,8 @@ struct SecureTaskDemoView: View {
                 let reply = try await DemoConnection(endpoint).call(.init(
                     action: "session_example_output", token: token, id: id, session_id: "fixture-session-002"
                 ))
-                guard isCurrent() else { return }
+                guard isCurrentExampleFetch(generation, id: parent, token: token),
+                      exampleFollowupID == id else { return }
                 guard reply.error == nil, let output = reply.session_example_output,
                       output.matchesCompletion(for: id), let text = output.boundedPreview else {
                     followupStatus = "尚未读到追问回复，未重发"
@@ -1090,7 +1089,8 @@ struct SecureTaskDemoView: View {
                 followupOutput = text
                 followupStatus = "模拟追问已完成"
             } catch {
-                guard isCurrent() else { return }
+                guard isCurrentExampleFetch(generation, id: parent, token: token),
+                      exampleFollowupID == id else { return }
                 followupStatus = "未能读取模拟追问，未重发"
             }
         }
