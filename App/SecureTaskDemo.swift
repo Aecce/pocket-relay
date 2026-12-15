@@ -396,6 +396,13 @@ private struct SavedDemoSession: Codable {
 
 @MainActor
 struct SecureTaskDemoView: View {
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var didEnterBackground = false
+
+    #if DEBUG && targetEnvironment(simulator)
+    private static let foregroundFixtureProcessID = UUID().uuidString.lowercased()
+    #endif
+
     @State private var host = ""
     @State private var port = "48082"
     @State private var fingerprint = ""
@@ -469,6 +476,14 @@ struct SecureTaskDemoView: View {
                 Text("支持内置模拟任务、样本校验和只读会话编号。不会提交真实 Codex 指令、运行用户命令或连接 SSH。")
                     .foregroundColor(.secondary)
                 Text(status).accessibilityIdentifier("demo.status")
+                #if DEBUG && targetEnvironment(simulator)
+                if followupFixtureEnabled,
+                   ProcessInfo.processInfo.arguments.contains("--secure-demo-test-foreground") {
+                    Text(verbatim: Self.foregroundFixtureProcessID)
+                        .font(.caption2)
+                        .accessibilityIdentifier("demo.fixture.process")
+                }
+                #endif
                 if let cancellationNotice {
                     Text(cancellationNotice).foregroundColor(.secondary)
                         .accessibilityIdentifier("demo.cancel.notice")
@@ -569,6 +584,18 @@ struct SecureTaskDemoView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 4)
                 .background(.regularMaterial)
+            }
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .background {
+                didEnterBackground = true
+            } else if phase == .active, didEnterBackground {
+                // Cold launch is handled by restore(). Returning from Home can
+                // read an existing child once, but must never submit it again.
+                didEnterBackground = false
+                guard followupFixtureEnabled, !busy, followupOutput == nil,
+                      let child = exampleFollowupID else { return }
+                fetchFollowup(id: child, send: false)
             }
         }
         .onDisappear { pairingConnection?.cancelBeforeSend() }
