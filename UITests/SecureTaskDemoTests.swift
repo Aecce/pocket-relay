@@ -271,8 +271,68 @@ final class SecureTaskDemoTests: XCTestCase {
         #endif
         waitForText(recoveredExample, expectedReply, timeout: 20, element: "demo.example.output")
         XCTAssertEqual(recoveredExample.staticTexts["demo.example.request.id"].label, savedRequest)
+        XCTAssertFalse(recoveredExample.buttons["demo.example.followup.send"].exists)
         XCTAssertTrue(recoveredExample.buttons["demo.example.receipt.read"].exists)
         XCTAssertFalse(recoveredExample.buttons["demo.example.dispatch"].exists)
+    }
+
+    func testTwoTurnExampleRecoversBothReplies() throws {
+        let marker = "TWO_TURN:"
+        let fixture = TaskDemoFixture.expectedReply
+        try XCTSkipUnless(fixture.hasPrefix(marker), "Requires the dedicated two-turn localhost fixture.")
+        let expectedFirst = String(fixture.dropFirst(marker.count))
+        XCTAssertTrue(expectedFirst.hasPrefix("POCKET_RELAY_FIXTURE_REPLY_"))
+        let expectedSecond = "POCKET_RELAY_FOLLOWUP:" + expectedFirst
+        let app = launch(pin: TaskDemoFixture.fingerprint, reset: true, port: "48084", twoTurns: true)
+        app.buttons["demo.pair"].tap()
+        waitForText(app, "已配对")
+        let list = app.buttons["demo.sessions.open"]
+        for _ in 0..<3 where !list.isHittable { app.scrollViews.firstMatch.swipeDown() }
+        guard list.isHittable else { return XCTFail("Synthetic session list is not tappable") }
+        list.tap()
+        XCTAssertTrue(app.buttons["demo.sessions.row.fixture-session-001"].waitForExistence(timeout: 15))
+        let row = app.buttons["demo.sessions.row.fixture-session-002"]
+        guard row.waitForExistence(timeout: 15), row.isHittable else {
+            return XCTFail("Two-turn example is not tappable")
+        }
+        row.tap()
+        let dispatch = app.buttons["demo.example.dispatch"]
+        guard dispatch.waitForExistence(timeout: 12), dispatch.isHittable else {
+            return XCTFail("First send is not tappable")
+        }
+        dispatch.tap()
+        app.buttons["确认提交内置模拟任务"].tap()
+
+        waitForText(app, expectedFirst, timeout: 20, element: "demo.example.output")
+        let parent = app.staticTexts["demo.example.request.id"].label
+        let sendFollowup = app.buttons["demo.example.followup.send"]
+        guard sendFollowup.waitForExistence(timeout: 12) else {
+            return XCTFail("No follow-up button after the first reply")
+        }
+        for _ in 0..<3 where !sendFollowup.isHittable { app.scrollViews.firstMatch.swipeUp() }
+        guard sendFollowup.isHittable else { return XCTFail("Follow-up button is not tappable") }
+        sendFollowup.tap()
+        waitForText(app, expectedSecond, timeout: 20, element: "demo.example.followup.output")
+        let child = app.staticTexts["demo.example.followup.id"].label
+        let parentPrefix = "模拟提交编号："
+        let childPrefix = "模拟追问编号："
+        XCTAssertTrue(parent.hasPrefix(parentPrefix))
+        XCTAssertTrue(child.hasPrefix(childPrefix))
+        let parentID = String(parent.dropFirst(parentPrefix.count))
+        let childID = String(child.dropFirst(childPrefix.count))
+        XCTAssertNotNil(UUID(uuidString: parentID))
+        XCTAssertNotNil(UUID(uuidString: childID))
+        XCTAssertNotEqual(parentID, childID)
+        XCTAssertEqual(app.staticTexts["demo.example.output"].label, expectedFirst)
+        app.terminate()
+
+        let reopened = launch(pin: TaskDemoFixture.fingerprint, port: "48084", twoTurns: true)
+        waitForText(reopened, expectedFirst, timeout: 20, element: "demo.example.output")
+        waitForText(reopened, expectedSecond, timeout: 20, element: "demo.example.followup.output")
+        XCTAssertEqual(reopened.staticTexts["demo.example.request.id"].label, parent)
+        XCTAssertEqual(reopened.staticTexts["demo.example.followup.id"].label, child)
+        XCTAssertFalse(reopened.buttons["demo.example.followup.send"].exists)
+        XCTAssertTrue(reopened.buttons["demo.example.followup.read"].exists)
     }
 
     #if POCKET_RELAY_ACK_GATE
@@ -465,9 +525,10 @@ final class SecureTaskDemoTests: XCTestCase {
 
     private func launch(pin: String, reset: Bool = false, host: String = "127.0.0.1",
                         port: String = "48082", code: String = TaskDemoFixture.code,
-                        localAccessTest: String = "") -> XCUIApplication {
+                        localAccessTest: String = "", twoTurns: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments = ["--secure-demo-test-loopback"] + (reset ? ["--secure-demo-test-reset"] : [])
+            + (twoTurns ? ["--secure-demo-test-two-turns"] : [])
         app.launchEnvironment = [
             "POCKET_DEMO_HOST": host,
             "POCKET_DEMO_PORT": port,
