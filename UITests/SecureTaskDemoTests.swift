@@ -280,10 +280,25 @@ final class SecureTaskDemoTests: XCTestCase {
         let app = launch(pin: TaskDemoFixture.fingerprint, reset: true, port: "48083")
         app.buttons["demo.pair"].tap()
         waitForText(app, "已配对")
-        app.buttons["demo.sessions.open"].tap()
-        XCTAssertTrue(app.staticTexts["demo.sessions.empty"].waitForExistence(timeout: 20))
-        app.buttons["demo.sessions.close"].tap()
         let list = app.buttons["demo.sessions.open"]
+        let listHeading = app.staticTexts["demo.sessions.heading"]
+        for _ in 0..<3 where !list.isHittable { app.scrollViews.firstMatch.swipeDown() }
+        guard list.isHittable else { return XCTFail("Sample session list is not tappable after pairing") }
+        list.tap()
+        guard listHeading.waitForExistence(timeout: 12) else {
+            return XCTFail("Sample session sheet did not open after pairing")
+        }
+        guard app.staticTexts["demo.sessions.empty"].waitForExistence(timeout: 10) else {
+            return XCTFail("First fixture response did not contain the expected empty list")
+        }
+        let close = app.buttons["demo.sessions.close"]
+        guard close.isHittable else { return XCTFail("Sample session sheet has no tappable close button") }
+        close.tap()
+        let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"),
+                                                   object: listHeading)
+        guard XCTWaiter.wait(for: [dismissed], timeout: 10) == .completed else {
+            return XCTFail("Sample session sheet did not dismiss")
+        }
         let canReopen = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"),
                                                    object: list)
         guard XCTWaiter.wait(for: [canReopen], timeout: 15) == .completed else {
@@ -291,7 +306,9 @@ final class SecureTaskDemoTests: XCTestCase {
         }
         list.tap()
         let row = app.buttons["demo.sessions.row.fixture-session-002"]
-        XCTAssertTrue(row.waitForExistence(timeout: 20))
+        guard row.waitForExistence(timeout: 20), row.isHittable else {
+            return XCTFail("Fixed synthetic task row did not become tappable")
+        }
         row.tap()
         let dispatch = app.buttons["demo.example.dispatch"]
         XCTAssertTrue(dispatch.waitForExistence(timeout: 12))
