@@ -337,7 +337,7 @@ private final class DemoConnection {
     }
 }
 
-private struct SavedDemoSession: Codable {
+private struct SavedDemoSession: Codable, Equatable {
     let host: String
     let port: String
     let fingerprint: String
@@ -373,12 +373,12 @@ private struct SavedDemoSession: Codable {
         return try JSONDecoder().decode(Self.self, from: bytes)
     }
 
-    func save(account: String) throws {
+    func save(account: String, existingOnly: Bool = false) throws {
         let query = Self.key(account)
         let data = try JSONEncoder().encode(self)
         let status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
         if status == errSecSuccess { return }
-        guard status == errSecItemNotFound else { throw KeychainError(status: status) }
+        guard status == errSecItemNotFound, !existingOnly else { throw KeychainError(status: status) }
         var item = query
         item[kSecValueData as String] = data
         item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
@@ -446,6 +446,11 @@ struct SecureTaskDemoView: View {
     @State private var pairingConnection: DemoConnection?
     @State private var waitingForPairingAccess = false
     @State private var showRecentReceipts = false
+    @State private var showAddressUpdate = false
+    @State private var proposedHost = ""
+    @State private var proposedPort = ""
+    @State private var addressUpdateStatus: String?
+    @State private var addressAttempt: UUID?
 
     private var terminal: Bool {
         ["finished", "cancelled", "interrupted", "checksum_complete", "checksum_failed"].contains(events.last?.stage ?? "")
@@ -553,6 +558,7 @@ struct SecureTaskDemoView: View {
                         Button("准备下一条", action: advance)
                             .accessibilityIdentifier("demo.advance")
                     }
+                    addressUpdateSection
                     Button("忘记本机配对", role: .destructive) { confirmForget = true }
                 }
             }
@@ -598,7 +604,14 @@ struct SecureTaskDemoView: View {
                 fetchFollowup(id: child, send: false)
             }
         }
-        .onDisappear { pairingConnection?.cancelBeforeSend() }
+        .onDisappear {
+            pairingConnection?.cancelBeforeSend()
+            if addressAttempt != nil {
+                addressAttempt = nil
+                addressUpdateStatus = nil
+                busy = false
+            }
+        }
         .navigationTitle("加密任务演示")
         .sheet(isPresented: $showRecentReceipts) {
             if let endpoint, let token {
@@ -787,6 +800,8 @@ struct SecureTaskDemoView: View {
     }
 
     private func forget() {
+        showAddressUpdate = false
+        addressUpdateStatus = nil
         bridgeCheckStatus = nil
         codexSessionIDs = nil
         codexListMessage = nil
@@ -822,6 +837,167 @@ struct SecureTaskDemoView: View {
         if let bridgeCheckStatus {
             Text(bridgeCheckStatus).font(.caption).foregroundColor(.secondary)
                 .accessibilityIdentifier("demo.bridge.result")
+        }
+    }
+
+    private var addressUpdateAllowed: Bool {
+        !submitted || paused || terminal || receiptReadStopped
+    }
+
+    @ViewBuilder
+    private var addressUpdateSection: some View {
+        Button(showAddressUpdate ? "关闭地址修改" : "更改桥接地址（保留配对）") {
+            showAddressUpdate.toggle()
+            if showAddressUpdate {
+                proposedHost = host
+                proposedPort = port
+                addressUpdateStatus = nil
+            }
+        }
+        .disabled(!addressUpdateAllowed)
+        .accessibilityIdentifier("demo.address.open")
+        if showAddressUpdate {
+            Text("只连接证书指纹相同的桥接，不重新配对或提交任务。")
+                .font(.caption)
+            TextField("新 Windows 局域网 IPv4", text: $proposedHost)
+                .keyboardType(.decimalPad)
+                .accessibilityIdentifier("demo.address.host")
+            TextField("新 TLS 端口", text: $proposedPort)
+                .keyboardType(.numberPad)
+                .accessibilityIdentifier("demo.address.port")
+            Button("验证并保存新地址", action: updateBridgeAddress)
+                .disabled(!addressUpdateAllowed)
+                .accessibilityIdentifier("demo.address.apply")
+        }
+        if let addressUpdateStatus {
+            Text(addressUpdateStatus).font(.caption)
+                .accessibilityIdentifier("demo.address.status")
+        }
+    }
+
+    private func updateBridgeAddress() {
+        guard addressUpdateAllowed, !busy, let previous = endpoint, let pairedToken = token else { return }
+        let nextHost = proposedHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nextPort = proposedPort.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate: DemoEndpoint
+        do {
+            candidate = try DemoEndpoint(host: nextHost, port: nextPort,
+                                         fingerprint: previous.fingerprint, allowLoopback: demoLoopback)
+        } catch {
+            addressUpdateStatus = "请检查新地址和端口，仍保留原地址"
+            return
+        }
+        guard candidate.address != previous.address || candidate.port != previous.port else {
+            addressUpdateStatus = "地址和端口未变"
+            return
+        }
+        let saved: SavedDemoSession
+        do {
+            guard let current = try SavedDemoSession.load(account: storageAccount),
+                  current.host == host, current.port == port, current.token == pairedToken,
+                  current.fingerprint == fingerprint, current.exampleRequestID == exampleRequestID,
+                  current.exampleFollowupID == exampleFollowupID,
+                  current.taskID == (targetLocked ? taskID : nil) else {
+                addressUpdateStatus = "本机配对记录已变化，未修改地址"
+                return
+            }
+            saved = current
+        } catch {
+            addressUpdateStatus = "无法读取本机记录，仍保留原地址"
+            return
+        }
+        let attempt = UUID()
+        addressAttempt = attempt
+        busy = true
+        addressUpdateStatus = "正在验证新地址…"
+        Task { @MainActor in
+            defer {
+                if addressAttempt == attempt {
+                    addressAttempt = nil
+                    busy = false
+                }
+            }
+            do {
+                let reply = try await DemoConnection(candidate).call(.init(action: "health", token: pairedToken))
+                guard addressAttempt == attempt, token == pairedToken, addressUpdateAllowed else { return }
+                guard reply.error == nil, reply.bridge_protocol == 1, reply.token == nil,
+                      reply.id == nil, reply.events == nil, reply.session_ids == nil,
+                      reply.session_example == nil, reply.session_example_receipt == nil,
+                      reply.session_example_output == nil, reply.receipts == nil,
+                      reply.target == nil, reply.kind == nil else {
+                    addressUpdateStatus = reply.error == "not_paired"
+                        ? "新地址的配对无效，仍保留原地址"
+                        : "新地址未通过桥接检查，仍保留原地址"
+                    return
+                }
+                try await verifyAddressReceipts(on: candidate, saved: saved, attempt: attempt)
+                guard addressAttempt == attempt, token == pairedToken, addressUpdateAllowed else { return }
+                do {
+                    guard try SavedDemoSession.load(account: storageAccount) == saved else {
+                        addressUpdateStatus = "本机配对记录已变化，未修改地址"
+                        return
+                    }
+                    try SavedDemoSession(host: nextHost, port: nextPort, fingerprint: saved.fingerprint,
+                                         token: saved.token, taskID: saved.taskID, target: saved.target,
+                                         kind: saved.kind, exampleRequestID: saved.exampleRequestID,
+                                         exampleFollowupID: saved.exampleFollowupID)
+                        .save(account: storageAccount, existingOnly: true)
+                } catch {
+                    addressUpdateStatus = "无法保存新地址，仍保留原地址"
+                    return
+                }
+                host = nextHost
+                port = nextPort
+                endpoint = candidate
+                bridgeCheckStatus = nil
+                addressUpdateStatus = "已更新桥接地址，配对和任务编号未变"
+                showAddressUpdate = false
+            } catch AddressReceiptError.missing {
+                guard addressAttempt == attempt else { return }
+                addressUpdateStatus = "新地址可连接，但找不到原任务回执，仍保留原地址，未重发"
+            } catch AddressReceiptError.invalid {
+                guard addressAttempt == attempt else { return }
+                addressUpdateStatus = "新地址无法确认原任务回执，仍保留原地址，未重发"
+            } catch DemoNetworkError.fingerprintMismatch {
+                guard addressAttempt == attempt else { return }
+                addressUpdateStatus = "新地址的证书指纹不同，仍保留原地址"
+            } catch {
+                guard addressAttempt == attempt else { return }
+                addressUpdateStatus = "未能验证新地址，仍保留原地址"
+            }
+        }
+    }
+
+    private enum AddressReceiptError: Error {
+        case missing, invalid
+    }
+
+    private func verifyAddressReceipts(on candidate: DemoEndpoint,
+                                       saved: SavedDemoSession, attempt: UUID) async throws {
+        // Verify exact saved IDs, not the recent-list window or completed previews.
+        // These requests never submit, cancel, or start a replacement task.
+        if let task = saved.taskID {
+            guard addressAttempt == attempt else { throw CancellationError() }
+            let reply = try await DemoConnection(candidate).call(
+                .init(action: "events", token: saved.token, id: task, after: 0, target: saved.target))
+            if reply.error == "unknown_task" { throw AddressReceiptError.missing }
+            guard reply.error == nil, reply.id == task, reply.target == saved.target,
+                  reply.token == nil, reply.session_example_receipt == nil,
+                  let events = reply.events, !events.isEmpty, events.count <= 3,
+                  events.enumerated().allSatisfy({ $0.element.seq == $0.offset + 1 }) else {
+                throw AddressReceiptError.invalid
+            }
+        }
+        for id in [saved.exampleRequestID, saved.exampleFollowupID].compactMap({ $0 }) {
+            guard addressAttempt == attempt else { throw CancellationError() }
+            let reply = try await DemoConnection(candidate).call(
+                .init(action: "session_example_receipt", token: saved.token,
+                      id: id, session_id: "fixture-session-002"))
+            if reply.error == "unknown_example_receipt" { throw AddressReceiptError.missing }
+            guard reply.error == nil, reply.token == nil, reply.id == nil, reply.events == nil,
+                  let receipt = reply.session_example_receipt, receipt.label(for: id) != nil else {
+                throw AddressReceiptError.invalid
+            }
         }
     }
 
