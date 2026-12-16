@@ -1,0 +1,88 @@
+name: iOS address migration
+on:
+  push:
+    branches: [prototype/ios15]
+    paths:
+      - App/SecureTaskDemo.swift
+      - UITests/SecureTaskDemoTests.swift
+      - bridge/address_migration_*.py
+      - .github/workflows/ios-address-migration.yml
+permissions:
+  contents: read
+jobs:
+  ios-address-migration:
+    runs-on: macos-26
+    timeout-minutes: 25
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Verify a paired endpoint move and receipt recovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d)"
+          fixture_pid=""
+          watcher_pid=""
+          trap 'if [ -n "$watcher_pid" ]; then kill "$watcher_pid" 2>/dev/null || true; fi; if [ -n "$fixture_pid" ]; then kill "$fixture_pid" 2>/dev/null || true; fi; rm -rf "$work"' EXIT
+          mkdir "$work/control"
+          id="$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for k,ds in json.load(sys.stdin)["devices"].items() if ".iOS-" in k for d in ds if d.get("isAvailable") and d["name"].startswith("iPhone")))')"
+          xcrun simctl bootstatus "$id" -b
+          python3 -u bridge/address_migration_fixture.py --control-dir "$work/control" > "$work/fixture-config" 2> "$work/fixture-stderr" &
+          fixture_pid=$!
+          python3 - "$work" <<'PYCONFIG'
+          import json, pathlib, re, sys, time, uuid
+          work = pathlib.Path(sys.argv[1])
+          config = work / "fixture-config"
+          for _ in range(80):
+              data = config.read_text() if config.exists() else ""
+              if data.endswith("\n"):
+                  break
+              time.sleep(.25)
+          else:
+              raise SystemExit("Disposable address fixture did not start")
+          try:
+              values = json.loads(data)
+              ports = [values["ports"][key] for key in ("original", "moved", "different", "stale")]
+              assert all(type(p) is int and 0 < p <= 65535 for p in ports) and len(set(ports)) == 4
+              assert re.fullmatch(r"[a-f0-9]{64}", values["fingerprint"])
+              assert re.fullmatch(r"[a-f0-9]{32}", values["code"])
+          except (AssertionError, ValueError, KeyError, TypeError):
+              raise SystemExit("Invalid disposable address fixture metadata") from None
+          nonce = uuid.uuid4().hex
+          (work / "nonce").write_text(nonce)
+          values = {"fingerprint": values["fingerprint"], "code": values["code"],
+                    "expectedReply": ":".join(["ADDRESS", *map(str, ports), nonce])}
+          pathlib.Path("UITests/TaskDemoFixture.swift").write_text(
+              "enum TaskDemoFixture { " +
+              "; ".join(f"static let {k} = {json.dumps(v)}" for k, v in values.items()) + " }\n"
+          )
+          PYCONFIG
+          xcodegen generate
+          flags=(-project PocketRelay.xcodeproj -scheme PocketRelay -destination "id=$id" -derivedDataPath build/sim-address)
+          if ! xcodebuild "${flags[@]}" build-for-testing > "$work/build.log" 2>&1; then
+            echo "Address migration suite did not compile."
+            exit 1
+          fi
+          python3 bridge/address_migration_verifier.py watch "$work" \
+            "$HOME/Library/Developer/CoreSimulator/Devices/$id/data/Containers/Data/Application" &
+          watcher_pid=$!
+          if ! xcodebuild "${flags[@]}" -parallel-testing-enabled NO \
+            -only-testing:PocketRelayUITests/SecureTaskDemoTests/testPairedAddressMigrationPreservesOriginalTask \
+            -resultBundlePath "$work/Address.xcresult" test-without-building > "$work/test.log" 2>&1; then
+            echo "Address migration simulator test failed."
+            if [ -d "$work/Address.xcresult" ]; then
+              xcrun xcresulttool get test-results summary --path "$work/Address.xcresult" \
+                | python3 -c 'import json,sys; s=json.load(sys.stdin); print({k:s.get(k) for k in ("totalTestCount","passedTests","failedTests","skippedTests")})' || true
+            fi
+            exit 1
+          fi
+          wait "$watcher_pid"
+          watcher_pid=""
+          xcrun xcresulttool get test-results summary --path "$work/Address.xcresult" > "$work/summary.json"
+          verified="$(cat "$work/verified-path")"
+          python3 bridge/address_migration_verifier.py "$work/summary.json" "$work/test.log" \
+            "$work/before-close" "$work/control/actions" "$work/task-id" "$verified"
