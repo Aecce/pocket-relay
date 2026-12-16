@@ -74,6 +74,23 @@ jobs:
             -only-testing:PocketRelayUITests/SecureTaskDemoTests/testPairedAddressMigrationPreservesOriginalTask \
             -resultBundlePath "$work/Address.xcresult" test-without-building > "$work/test.log" 2>&1; then
             echo "Address migration simulator test failed."
+            # Export only fixed labels, bounded counts, and XCTest source lines;
+            # assertion text and runner paths can contain fixture values.
+            python3 - "$work" <<'PYDIAG' || true
+          import collections, pathlib, re, sys
+          work = pathlib.Path(sys.argv[1])
+          allowed = ("original pair", "original start", "original events",
+                     "stale health", "stale events", "moved health", "moved events")
+          actions = work / "control" / "actions"
+          counts = collections.Counter(actions.read_text(errors="replace").splitlines()) if actions.is_file() else {}
+          for action in allowed:
+              print(f"Address fixture {action}: {min(counts.get(action, 0), 999)}")
+          print("Address fixture old listener closed:", "yes" if (work / "control" / "original-closed").is_file() else "no")
+          raw = (work / "test.log").read_text(errors="replace")
+          locations = re.findall(r"(?m)^/[^\r\n]*?/SecureTaskDemoTests\.swift:([1-9][0-9]{0,3}): (?:error|failed)\b", raw)
+          lines = sorted(set(map(int, locations)))[:12]
+          print("Address XCTest assertion lines:", ", ".join(map(str, lines)) if lines else "unavailable")
+          PYDIAG
             if [ -d "$work/Address.xcresult" ]; then
               xcrun xcresulttool get test-results summary --path "$work/Address.xcresult" \
                 | python3 -c 'import json,sys; s=json.load(sys.stdin); print({k:s.get(k) for k in ("totalTestCount","passedTests","failedTests","skippedTests")})' || true
