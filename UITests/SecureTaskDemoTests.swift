@@ -335,6 +335,105 @@ final class SecureTaskDemoTests: XCTestCase {
         XCTAssertTrue(reopened.buttons["demo.example.followup.read"].exists)
     }
 
+    func testPairedAddressMigrationPreservesOriginalTask() throws {
+        let fields = TaskDemoFixture.expectedReply.split(separator: ":", omittingEmptySubsequences: false)
+        try XCTSkipUnless(fields.first == "ADDRESS", "Requires the dedicated loopback address fixture.")
+        guard fields.count == 6, !TaskDemoFixture.fingerprint.isEmpty, !TaskDemoFixture.code.isEmpty,
+              fields[5].range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil else {
+            return XCTFail("Invalid disposable address fixture")
+        }
+        let ports = Array(fields[1...4]).compactMap { UInt16($0) }
+        guard ports.count == 4, Set(ports).count == 4, ports.allSatisfy({ $0 > 0 }) else {
+            return XCTFail("Expected four distinct local ports")
+        }
+        let original = String(ports[0])
+        let moved = String(ports[1])
+        let different = String(ports[2])
+        let stale = String(ports[3])
+        let tmp = FileManager.default.temporaryDirectory
+        let marker = tmp.appendingPathComponent("pocket-relay-address-\(fields[5]).close")
+        let closed = marker.deletingPathExtension().appendingPathExtension("closed")
+        let verified = marker.deletingPathExtension().appendingPathExtension("verified")
+        defer {
+            for url in [marker, closed] { try? FileManager.default.removeItem(at: url) }
+        }
+
+        func changePort(_ app: XCUIApplication, to new: String) -> Bool {
+            let open = app.buttons["demo.address.open"]
+            for _ in 0..<5 where !open.isHittable { app.scrollViews.firstMatch.swipeUp() }
+            guard open.isHittable else {
+                XCTFail("Paired address editor is not reachable")
+                return false
+            }
+            open.tap()
+            let port = app.textFields["demo.address.port"]
+            for _ in 0..<3 where !port.isHittable { app.scrollViews.firstMatch.swipeUp() }
+            guard port.isHittable, let current = port.value as? String, current == original else {
+                XCTFail("Editor did not begin with saved original port")
+                return false
+            }
+            port.tap()
+            port.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: current.count) + new)
+            let apply = app.buttons["demo.address.apply"]
+            for _ in 0..<4 where !apply.isHittable { app.scrollViews.firstMatch.swipeUp() }
+            guard apply.isHittable else {
+                XCTFail("Save control is not reachable")
+                return false
+            }
+            apply.tap()
+            return true
+        }
+
+        guard let first = launchAddressFixture(port: original, reset: true) else { return }
+        first.buttons["demo.pair"].tap()
+        waitForText(first, "已配对")
+        first.buttons["demo.start"].tap()
+        waitForText(first, "模拟任务已完成", timeout: 25)
+        let label = first.staticTexts["demo.task.id"].label
+        let prefix = "任务编号："
+        let id = String(label.dropFirst(prefix.count))
+        guard label.hasPrefix(prefix), UUID(uuidString: id)?.uuidString.lowercased() == id,
+              changePort(first, to: different) else { return XCTFail("Missing original recorded task") }
+        waitForText(first, "新地址的证书指纹不同，仍保留原地址", timeout: 15,
+                    element: "demo.address.status")
+        first.terminate()
+
+        guard let afterRejection = launchAddressFixture(port: original) else { return }
+        waitForText(afterRejection, "模拟任务已完成", timeout: 25)
+        XCTAssertEqual(afterRejection.staticTexts["demo.task.id"].label, label)
+        XCTAssertFalse(afterRejection.buttons["demo.pair"].exists)
+        guard changePort(afterRejection, to: stale) else { return }
+        waitForText(afterRejection, "新地址可连接，但找不到原任务回执，仍保留原地址，未重发",
+                    timeout: 15, element: "demo.address.status")
+        afterRejection.terminate()
+
+        guard let afterStale = launchAddressFixture(port: original) else { return }
+        waitForText(afterStale, "模拟任务已完成", timeout: 25)
+        XCTAssertEqual(afterStale.staticTexts["demo.task.id"].label, label)
+        XCTAssertFalse(afterStale.buttons["demo.pair"].exists)
+        XCTAssertFalse(afterStale.buttons["demo.start"].exists)
+        guard changePort(afterStale, to: moved) else { return }
+        waitForText(afterStale, "已更新桥接地址，配对和任务编号未变", timeout: 15,
+                    element: "demo.address.status")
+        afterStale.terminate()
+
+        // XCTest starts again with the now-dead fallback port in launch config.
+        // Only the saved new endpoint can retrieve the receipt after restart.
+        try id.write(to: marker, atomically: true, encoding: .ascii)
+        let closedOriginal = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            (try? String(contentsOf: closed, encoding: .ascii)) == id
+        }, object: nil)
+        guard XCTWaiter.wait(for: [closedOriginal], timeout: 20) == .completed else {
+            return XCTFail("Runner did not close the original listener")
+        }
+        guard let reopened = launchAddressFixture(port: original) else { return }
+        waitForText(reopened, "模拟任务已完成", timeout: 25)
+        XCTAssertEqual(reopened.staticTexts["demo.task.id"].label, label)
+        XCTAssertFalse(reopened.buttons["demo.pair"].exists)
+        XCTAssertFalse(reopened.buttons["demo.start"].exists)
+        try id.write(to: verified, atomically: true, encoding: .ascii)
+    }
+
     func testSameProcessForegroundReadsOriginalFollowup() throws {
         let marker = "FOREGROUND:"
         let fixture = TaskDemoFixture.expectedReply
@@ -623,7 +722,8 @@ final class SecureTaskDemoTests: XCTestCase {
     private func launch(pin: String, reset: Bool = false, host: String = "127.0.0.1",
                         port: String = "48082", code: String = TaskDemoFixture.code,
                         localAccessTest: String = "", twoTurns: Bool = false,
-                        foregroundFixture: Bool = false) -> XCUIApplication {
+                        foregroundFixture: Bool = false,
+                        deferDemoNavigation: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments = ["--secure-demo-test-loopback"] + (reset ? ["--secure-demo-test-reset"] : [])
             + (twoTurns ? ["--secure-demo-test-two-turns"] : [])
@@ -636,7 +736,28 @@ final class SecureTaskDemoTests: XCTestCase {
             "POCKET_DEMO_LOCAL_ACCESS_TEST": localAccessTest
         ]
         app.launch()
-        app.buttons["taskDemo.open"].tap()
+        if !deferDemoNavigation { app.buttons["taskDemo.open"].tap() }
+        return app
+    }
+
+    private func launchAddressFixture(port: String, reset: Bool = false) -> XCUIApplication? {
+        let app = launch(pin: TaskDemoFixture.fingerprint, reset: reset, port: port,
+                         deferDemoNavigation: true)
+        let open = app.buttons["taskDemo.open"]
+        let destination = app.staticTexts["demo.status"]
+        guard open.waitForExistence(timeout: 10), open.isHittable else {
+            XCTFail("Could not open encrypted task demo from the home screen")
+            return nil
+        }
+        open.tap()
+        if !destination.waitForExistence(timeout: 5), open.isHittable, !destination.exists {
+            // Retry only a dropped navigation tap, never a pairing or task command.
+            open.tap()
+        }
+        guard destination.waitForExistence(timeout: 8) else {
+            XCTFail("Encrypted task demo did not open; no network assertion performed")
+            return nil
+        }
         return app
     }
 
