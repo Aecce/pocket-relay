@@ -33,17 +33,25 @@ jobs:
           xcrun simctl bootstatus "$id" -b
           python3 -u bridge/address_migration_fixture.py --control-dir "$work/control" > "$work/fixture-config" 2> "$work/fixture-stderr" &
           fixture_pid=$!
-          python3 - "$work" <<'PYCONFIG'
-          import json, pathlib, re, sys, time, uuid
+          python3 - "$work" "$fixture_pid" <<'PYCONFIG'
+          import json, os, pathlib, re, sys, time, uuid
           work = pathlib.Path(sys.argv[1])
+          pid = int(sys.argv[2])
           config = work / "fixture-config"
-          for _ in range(80):
+          started = time.monotonic()
+          deadline = started + 120
+          while True:
+              try:
+                  os.kill(pid, 0)
+              except ProcessLookupError:
+                  raise SystemExit("Disposable address fixture exited before readiness") from None
               data = config.read_text() if config.exists() else ""
               if data.endswith("\n"):
                   break
-              time.sleep(.25)
-          else:
-              raise SystemExit("Disposable address fixture did not start")
+              now = time.monotonic()
+              if now >= deadline:
+                  raise SystemExit("Disposable address fixture not ready within 120 seconds")
+              time.sleep(min(.25, deadline - now))
           try:
               values = json.loads(data)
               ports = [values["ports"][key] for key in ("original", "moved", "different", "stale")]
@@ -52,6 +60,7 @@ jobs:
               assert re.fullmatch(r"[a-f0-9]{32}", values["code"])
           except (AssertionError, ValueError, KeyError, TypeError):
               raise SystemExit("Invalid disposable address fixture metadata") from None
+          print(f"Disposable address fixture ready after {time.monotonic() - started:.1f}s")
           nonce = uuid.uuid4().hex
           (work / "nonce").write_text(nonce)
           values = {"fingerprint": values["fingerprint"], "code": values["code"],
