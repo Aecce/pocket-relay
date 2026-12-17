@@ -78,6 +78,7 @@ jobs:
                   raise SystemExit("App never signaled background")
               time.sleep(0.05)
           background = matches[0]
+          (work / "background-seen").touch()
           child = background.read_text(encoding="ascii")
           if not re.fullmatch(r"[0-9a-f-]{36}", child) or str(uuid.UUID(child)) != child:
               raise SystemExit("Invalid synthetic child ID")
@@ -100,18 +101,40 @@ jobs:
           PYRUNNER
           runner_pid=$!
           # Raw simulator logs may include the disposable pairing or test reply. Record no such log.
+          foreground_diagnostics() {
+            python3 - "$work" <<'PYDIAG' || true
+          import collections, pathlib, re, sys
+          work = pathlib.Path(sys.argv[1])
+          audit = work / "audit"
+          events = collections.Counter(line.partition(" ")[0] for line in
+                                       audit.read_text(errors="replace").splitlines()) if audit.is_file() else {}
+          phases = ("first", "followup", "child_read_waiting", "child_read_ready")
+          markers = ("background-seen", "release", "second-path")
+          print("Foreground phases:", ", ".join(f"{k}={events.get(k, 0)}" for k in phases))
+          print("Foreground markers:", ", ".join(f"{k}={(work / k).is_file()}" for k in markers))
+          log = work / "xcodebuild.log"
+          raw = log.read_text(errors="replace") if log.is_file() else ""
+          locations = re.findall(r"(?m)^/[^\r\n]*?/SecureTaskDemoTests\.swift:([1-9][0-9]{0,3}): (?:error|failed)\b", raw)
+          lines = sorted(set(map(int, locations)))[:12]
+          print("Foreground XCTest assertion lines:", ", ".join(map(str, lines)) or "unavailable")
+          PYDIAG
+          }
           if ! xcodebuild "${flags[@]}" \
             -parallel-testing-enabled NO -resultBundlePath dist/Foreground.xcresult \
             -only-testing:PocketRelayUITests/SecureTaskDemoTests/testSameProcessForegroundReadsOriginalFollowup \
             test-without-building > "$work/xcodebuild.log" 2>&1; then
             echo "Foreground simulator build or test failed."
+            foreground_diagnostics
             if [ -d dist/Foreground.xcresult ]; then
               xcrun xcresulttool get test-results summary --path dist/Foreground.xcresult \
                 | python3 -c 'import json,sys; s=json.load(sys.stdin); print({k:s.get(k) for k in ("totalTestCount","passedTests","failedTests","skippedTests")})' || true
             fi
             exit 1
           fi
-          wait "$runner_pid"
+          if ! wait "$runner_pid"; then
+            foreground_diagnostics
+            exit 1
+          fi
           runner_pid=""
           xcrun xcresulttool get test-results summary --path dist/Foreground.xcresult > "$work/summary.json"
           python3 - "$work/summary.json" "$work/xcodebuild.log" "$work" <<'PYRESULT'
