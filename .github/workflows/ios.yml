@@ -229,7 +229,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install XcodeGen
         run: brew install xcodegen
-      - name: Verify two synthetic replies after restarting the app
+      - name: Verify near-limit UTF-8 replies after restarting the app
         shell: bash
         run: |
           set -euo pipefail
@@ -239,7 +239,7 @@ jobs:
           trap 'if [ -n "$fixture_pid" ]; then kill "$fixture_pid" 2>/dev/null || true; fi; rm -rf "$work"' EXIT
           id="$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for k,ds in json.load(sys.stdin)["devices"].items() if ".iOS-" in k for d in ds if d.get("isAvailable") and d["name"].startswith("iPhone")))')"
           xcrun simctl bootstatus "$id" -b
-          python3 -u bridge/session_list_fixture.py --port 48084 --two-turn-example \
+          python3 -u bridge/session_list_fixture.py --port 48084 --two-turn-example --two-turn-utf8 \
             --example-output-file "$work/expected" > "$work/fixture.log" 2>&1 &
           fixture_pid=$!
           for i in {1..40}; do
@@ -254,13 +254,16 @@ jobs:
           code = re.search(r"(?m)^PAIR ([0-9a-f]{32})$", data)
           if not pin or not code or not re.search(r"(?m)^READY 127\.0\.0\.1:48084$", data):
               raise SystemExit("Disposable two-turn fixture failed to start")
-          expected = (work / "expected").read_text(encoding="ascii")
-          if not re.fullmatch(r"POCKET_RELAY_FIXTURE_REPLY_[0-9a-f]{32}", expected):
+          expected = (work / "expected").read_text(encoding="utf-8")
+          if not re.fullmatch(r"POCKET_RELAY_FIXTURE_REPLY_[0-9a-f]{32}中{653}🙂OK", expected):
               raise SystemExit("Invalid out-of-band synthetic reply")
+          child_json = json.dumps("POCKET_RELAY_FOLLOWUP:" + expected, ensure_ascii=False)
+          if len(child_json.encode("utf-8")) != 2048:
+              raise SystemExit("Synthetic follow-up no longer exercises the exact preview limit")
           fields = dict(fingerprint=pin[1], code=code[1], expectedReply="TWO_TURN:" + expected)
           pathlib.Path("UITests/TaskDemoFixture.swift").write_text(
               "enum TaskDemoFixture { " +
-              "; ".join(f"static let {key} = {json.dumps(value)}" for key, value in fields.items()) + " }\n"
+              "; ".join(f"static let {key} = {json.dumps(value, ensure_ascii=False)}" for key, value in fields.items()) + " }\n"
           )
           PYFIXTURE
           xcodegen generate
@@ -288,5 +291,5 @@ jobs:
           log = pathlib.Path(sys.argv[2]).read_text()
           if not re.search(r"(?m)^Test Case '-\[[^ ]+ testTwoTurnExampleRecoversBothReplies\]' passed\b", log):
               raise SystemExit("The named two-turn simulator test did not pass")
-          print("Verified clean reopen: the original two simulated replies and IDs were recovered.")
+          print("Verified clean reopen: both near-limit UTF-8 simulated replies and their original IDs were recovered.")
           PYRESULT
