@@ -66,14 +66,19 @@ class FixtureScope:
     session_id: str
 
 
+def example_output_json(value):
+    """Serialize preview text and its envelope with the same UTF-8 byte rules."""
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
 def bounded_example_output(value):
     if not isinstance(value, str) or not 0 < len(value) <= MAX_EXAMPLE_OUTPUT_JSON:
         return None
     try:
-        value.encode("utf-8", errors="strict")
+        size = len(example_output_json(value))
     except UnicodeEncodeError:
         return None
-    return value if len(json.dumps(value)) <= MAX_EXAMPLE_OUTPUT_JSON else None
+    return value if size <= MAX_EXAMPLE_OUTPUT_JSON else None
 
 
 def simulate_dispatch(_session, _request_id):
@@ -565,7 +570,18 @@ def exchange(conn, demo):
                 response = demo.handle(json.loads(line))
             except (ValueError, RecursionError):
                 response = {"error": "invalid_request"}
-            conn.sendall(json.dumps(response, separators=(",", ":")).encode("utf-8") + b"\n")
+            if "session_example_output" in response:
+                frame = example_output_json(response) + b"\n"
+                if len(frame) > MAX_FRAME:
+                    # Keep completion readable even if future metadata crowds out the preview.
+                    preview = dict(response["session_example_output"])
+                    preview.pop("text", None)
+                    frame = example_output_json({"session_example_output": preview}) + b"\n"
+                if len(frame) > MAX_FRAME:
+                    return
+            else:
+                frame = json.dumps(response, separators=(",", ":")).encode("utf-8") + b"\n"
+            conn.sendall(frame)
             return
 
 

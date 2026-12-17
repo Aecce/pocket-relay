@@ -612,7 +612,7 @@ class ExampleDispatchTest(unittest.TestCase):
 
         demo = self.connect(provider)
         token = demo.handle({"action": "pair", "code": demo.code})["token"]
-        for value in (None, "", "x" * 3000, "界" * 400, chr(0xd800)):
+        for value in (None, "", "x" * 3000, "界" * 683, chr(0xd800)):
             with self.subTest(sample=type(value).__name__, length=len(value or "")):
                 self.task = str(uuid.uuid4())
                 samples[self.task] = value
@@ -632,6 +632,54 @@ class ExampleDispatchTest(unittest.TestCase):
                 ).fetchone()
                 self.assertEqual(stored, (1, None))
                 self.assertEqual(self.sent[before:], [(self.session, self.task)])
+
+    def test_preview_wire_budget_preserves_utf8_and_completion_after_reopen(self):
+        samples = {}
+
+        def provider(session, task):
+            return CompletedExample(self.send(session, task), samples[task])
+
+        def read_wire(demo, payload):
+            class Wire:
+                request = json.dumps(payload).encode("ascii") + b"\n"
+                response = b""
+
+                def settimeout(self, timeout):
+                    pass
+
+                def recv(self, size):
+                    chunk, self.request = self.request[:size], self.request[size:]
+                    return chunk
+
+                def sendall(self, data):
+                    self.response += data
+
+            wire = Wire()
+            exchange(wire, demo)
+            self.assertLessEqual(len(wire.response), 4096)
+            self.assertTrue(wire.response.endswith(b"\n"))
+            return wire.response, json.loads(wire.response)
+
+        demo = self.connect(provider)
+        token = demo.handle({"action": "pair", "code": demo.code})["token"]
+        for char, limit in (("A", 2046), ("中", 682), ("👍", 511),
+                            ("\n", 1023), ("\\", 1023)):
+            for count in (limit, limit + 1):
+                with self.subTest(character=char, count=count):
+                    self.task = str(uuid.uuid4())
+                    self.turn = str(uuid.uuid4())
+                    samples[self.task] = char * count
+                    demo.handle(self.request("session_example_start", token))
+                    demo.db.close()
+                    demo = self.connect(provider)
+                    frame, result = read_wire(demo, self.request("session_example_output", token))
+                    expected = {"id": self.task, "session_id": self.session, "state": "completed"}
+                    if count == limit:
+                        expected["text"] = samples[self.task]
+                        if ord(char) > 127:
+                            self.assertIn(char.encode("utf-8"), frame)
+                    self.assertEqual(result, {"session_example_output": expected})
+        self.assertEqual(self.sent, [(self.session, task) for task in samples])
 
     def test_legacy_completed_example_keeps_its_existing_output(self):
         token = "a" * 64
