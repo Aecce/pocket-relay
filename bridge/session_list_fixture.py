@@ -232,11 +232,15 @@ def main():
     parser.add_argument("--provider", choices=("empty", "rows", "codex-rows", "out-of-scope"))
     parser.add_argument("--two-turn-example", action="store_true",
                         help="Enable a fixed follow-up on this disposable loopback fixture.")
+    parser.add_argument("--two-turn-utf8", action="store_true",
+                        help="Use a near-limit Chinese and emoji reply in the two-turn fixture.")
     parser.add_argument("--two-turn-dispatch-audit", type=Path,
                         help="Record request IDs of the synthetic dispatch callbacks.")
     parser.add_argument("--two-turn-preview-release", type=Path,
                         help="Hide completed follow-up text until this runner-owned file appears.")
     args = parser.parse_args()
+    if args.two_turn_utf8 and not args.two_turn_example:
+        parser.error("--two-turn-utf8 requires --two-turn-example")
     if args.two_turn_preview_release is not None:
         release = args.two_turn_preview_release.resolve()
         others = (args.example_output_file, args.two_turn_dispatch_audit)
@@ -304,8 +308,11 @@ def main():
             # Test runner reads the expected value separately from the TLS data path.
             # The app never receives it as configuration or as part of the request.
             example_output = f"POCKET_RELAY_FIXTURE_REPLY_{uuid.uuid4().hex}"
+            if args.two_turn_utf8:
+                # With the follow-up prefix and JSON quotes, the child uses exactly 2,048 bytes.
+                example_output += "中" * 653 + "🙂OK"
             if args.example_output_file is not None:
-                args.example_output_file.write_text(example_output, encoding="ascii")
+                args.example_output_file.write_text(example_output, encoding="utf-8")
         demo = (RecoveryFixture(args.recovery_audit, read_examples, read_codex_fixture,
                                 example_output=example_output,
                                 delay_example_preview=args.delay_example_preview,
